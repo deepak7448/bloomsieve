@@ -26,9 +26,9 @@ import time
 import uuid
 from collections.abc import Iterable, Iterator
 from types import TracebackType
-from typing import Any
+from typing import Any, Literal
 
-from .core import BloomFilter, _publish_file
+from .core import DEFAULT_FILE_MODE, BloomFilter, _publish_file
 from .utils import get_optimal_m_k
 
 try:
@@ -36,7 +36,20 @@ try:
 except ImportError:  # pragma: no cover - Windows has no fcntl
     fcntl = None  # type: ignore[assignment]
 
+try:
+    from redis.exceptions import RedisError
+except ImportError:  # pragma: no cover - redis is an optional dependency
+    RedisError = OSError  # type: ignore[assignment,misc]
+
 logger = logging.getLogger(__name__)
+
+#: What a failed Redis call counts as.  ``OSError`` covers socket errors that a
+#: client lets through (and builtin ``TimeoutError``/``ConnectionError``).
+#: Anything else, such as a ``TypeError`` for a bad item, is a bug and propagates.
+_REDIS_ERRORS: tuple[type[BaseException], ...] = (RedisError, OSError)
+
+OnError = Literal["assume_present", "assume_absent", "raise"]
+_ON_ERROR_VALUES = ("assume_present", "assume_absent", "raise")
 
 _SAFE_FILENAME = re.compile(r"[^A-Za-z0-9_.-]")
 _TRUST_SUFFIX = ".synced"
@@ -191,6 +204,21 @@ class BloomFilterService:
             size of local mirrors.
         use_mmap: Enable the local pre-filter on this host.
         mmap_dir: Directory holding local mirror files (default ``./bloom_filters``).
+        on_error: What a public method does when Redis fails (a ``redis.RedisError``
+            or ``OSError``).  ``"assume_present"`` (default): lookups answer
+            ``True`` (safe for de-duplication: a failed check never lets a
+            duplicate through) and other methods return ``False``; the failure is
+            logged.  ``"assume_absent"``: the same, except that lookups answer
+            ``False`` (for uses that must fail open).  ``"raise"``: the error
+            propagates to the caller, nothing is logged.  Expected replies are not
+            failures in any mode: ``create_filter`` on an existing filter returns
+            ``True``, ``get_info`` on a missing filter reports ``ratio`` 1.0, and
+            ``swap`` from a missing temporary filter returns ``False``.  Other
+            exceptions (bugs, a bad item type) always propagate.
+        file_mode: Permissions for new mirror and state files (default ``0o600``,
+            owner only; the umask still applies).  Anyone who can write a mirror can
+            make lookups skip Redis with a wrong answer, so keep it private unless
+            all users sharing ``mmap_dir`` are trusted.
         replicate: Record every write in a per-filter change log in Redis so that
             local mirrors on *other* hosts learn about it (default ``True``).  Turn
             it off only if all writers of a filter share one mirror directory, or
@@ -245,7 +273,11 @@ class BloomFilterService:
         replicate: bool = True,
         sync_interval: float = 0.5,
         max_log_entries: int = 1_000_000,
+        file_mode: int = DEFAULT_FILE_MODE,
+        on_error: OnError = "assume_present",
     ):
+        if on_error not in _ON_ERROR_VALUES:
+            raise ValueError(f"on_error must be one of {_ON_ERROR_VALUES}, got {on_error!r}")
         self.redis = redis_client
         self.capacity = capacity
         self.error_rate = error_rate
@@ -255,6 +287,8 @@ class BloomFilterService:
         self.replicate = replicate
         self.sync_interval = sync_interval
         self.max_log_entries = max_log_entries
+        self.file_mode = file_mode
+        self.on_error = on_error
 
         if replicate:
             pool_kwargs = getattr(getattr(redis_client, "connection_pool", None), "connection_kwargs", {})
@@ -324,7 +358,8 @@ class BloomFilterService:
         try:
             entry.bf.flush()
             tmp = f"{marker_path}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, self.file_mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(marker, fh)
             os.replace(tmp, marker_path)
         except (OSError, RuntimeError, ValueError) as exc:
@@ -348,7 +383,7 @@ class BloomFilterService:
         cap = capacity if capacity is not None else self.capacity
         err = error_rate if error_rate is not None else self.error_rate
         try:
-            bf = BloomFilter(capacity=cap, error_rate=err, filepath=filepath)
+            bf = BloomFilter(capacity=cap, error_rate=err, filepath=filepath, mode=self.file_mode)
             identity = _file_identity(os.fstat(bf._file.fileno()))  # type: ignore[union-attr]
             file_id = bf._ensure_file_id()
         except Exception as exc:
@@ -570,7 +605,8 @@ class BloomFilterService:
         data = data or b""
 
         path = self._mmap_path(name)
-        lock_fh = open(path + ".lock", "a+b")
+        lock_fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT | os.O_APPEND, self.file_mode)
+        lock_fh = os.fdopen(lock_fd, "a+b")
         try:
             if fcntl is not None:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)  # one bootstrap per host at a time
@@ -591,7 +627,7 @@ class BloomFilterService:
                 self._remove_quietly(path + _TRUST_SUFFIX)
                 self._mirrors.pop(name, None)
                 fresh.bf.close()
-                _publish_file(path, m, k, replace=True)
+                _publish_file(path, m, k, replace=True, mode=self.file_mode)
                 fresh = self._open_mirror(name, None, None)
                 if fresh is None:
                     return None
@@ -729,6 +765,16 @@ class BloomFilterService:
 
     # ------------------------------------------------------------------ public API
 
+    def _redis_failed(self, level: int, message: str, *args: Any) -> None:
+        """Handle a Redis failure inside an ``except`` block: re-raise it or log it."""
+        if self.on_error == "raise":
+            raise  # always called from an except block
+        logger.log(level, message, *args)
+
+    @property
+    def _lookup_fallback(self) -> bool:
+        return self.on_error != "assume_absent"
+
     def create_filter(
         self,
         name: str,
@@ -748,13 +794,13 @@ class BloomFilterService:
 
         try:
             self.redis.execute_command("BF.RESERVE", name, str(err), str(cap), "EXPANSION", str(self.expansion))
-        except Exception as exc:
+        except _REDIS_ERRORS as exc:
             message = str(exc)
             if "item exists" in message or "already exists" in message:
                 if self.use_mmap:
                     self._init_mmap(name, cap, err)
                 return True
-            logger.warning("BF.RESERVE failed for %s: %s", name, message)
+            self._redis_failed(logging.WARNING, "BF.RESERVE failed for %s: %s", name, message)
             return False
 
         if self.replicate:
@@ -773,7 +819,8 @@ class BloomFilterService:
     def add(self, name: str, item: str | bytes) -> bool:
         """Add an item to the filter (local mirror first, then Redis).
 
-        Returns ``True`` when Redis accepted the write.
+        Returns ``True`` when Redis accepted the write, ``False`` when it failed
+        (or raises, with ``on_error="raise"``).
         """
         if self.use_mmap:
             self._local_add(name, item)
@@ -782,8 +829,8 @@ class BloomFilterService:
                 self._write_items(name, [item])
             else:
                 self.redis.execute_command("BF.ADD", name, item)
-        except Exception as exc:
-            logger.warning("BF.ADD failed for %s: %s", name, exc)
+        except _REDIS_ERRORS as exc:
+            self._redis_failed(logging.WARNING, "BF.ADD failed for %s: %s", name, exc)
             return False
         self._sync_after_write(name)
         return True
@@ -791,7 +838,8 @@ class BloomFilterService:
     def add_many(self, name: str, items: Iterable[str | bytes]) -> bool:
         """Add many items, sending all chunks to Redis in one round trip.
 
-        Returns ``True`` when Redis accepted every chunk.
+        Returns ``True`` when Redis accepted every chunk, ``False`` when it failed
+        (or raises, with ``on_error="raise"``).
         """
         items = list(items)
         if not items:
@@ -812,8 +860,8 @@ class BloomFilterService:
             for result in pipe.execute():
                 if self.replicate and result and result[1]:
                     logger.error("change log of %s overflowed; replication is disabled until rebuild", name)
-        except Exception as exc:
-            logger.warning("BF.MADD failed for %s: %s", name, exc)
+        except _REDIS_ERRORS as exc:
+            self._redis_failed(logging.WARNING, "BF.MADD failed for %s: %s", name, exc)
             return False
         self._sync_after_write(name)
         return True
@@ -824,8 +872,7 @@ class BloomFilterService:
         With a usable local mirror, a definite-negative local answer returns
         ``False`` without a Redis request.  Everything else (possible positive,
         mirror not caught up, or mmap disabled) verifies against RedisBloom.  If
-        Redis is unreachable the method falls back to a conservative ``True`` and
-        logs a warning.
+        that fails, the answer depends on ``on_error`` (default: ``True``).
         """
         if self.use_mmap:
             bf = self._usable_mirror(name)
@@ -837,16 +884,17 @@ class BloomFilterService:
                     logger.warning("failed to read local mmap filter %s: %s", name, exc)
         try:
             return bool(self.redis.execute_command("BF.EXISTS", name, item))
-        except Exception as exc:
-            logger.warning("BF.EXISTS failed for %s (returning a conservative True): %s", name, exc)
-            return True
+        except _REDIS_ERRORS as exc:
+            fallback = self._lookup_fallback
+            self._redis_failed(logging.WARNING, "BF.EXISTS failed for %s (answering %s): %s", name, fallback, exc)
+            return fallback
 
     def exists_many(self, name: str, items: Iterable[str | bytes]) -> list[bool]:
         """Check many items; one result per item, in order.
 
         Local definite negatives are answered without Redis; all remaining items are
         verified with ``BF.MEXISTS`` in a single round trip.  On a Redis failure the
-        unverified items are reported as a conservative ``True``.
+        unverified items get the ``on_error`` answer (default: ``True``).
         """
         items = list(items)
         results = [True] * len(items)
@@ -869,11 +917,14 @@ class BloomFilterService:
             index_chunks = list(_chunks(pending, _CHUNK_SIZE))
             for chunk in index_chunks:
                 pipe.execute_command("BF.MEXISTS", name, *(items[i] for i in chunk))
-            for chunk, answers in zip(index_chunks, pipe.execute()):
-                for i, answer in zip(chunk, answers):
+            for chunk, answers in zip(index_chunks, pipe.execute(), strict=True):
+                for i, answer in zip(chunk, answers, strict=True):
                     results[i] = bool(answer)
-        except Exception as exc:
-            logger.warning("BF.MEXISTS failed for %s (returning a conservative True): %s", name, exc)
+        except _REDIS_ERRORS as exc:
+            fallback = self._lookup_fallback
+            self._redis_failed(logging.WARNING, "BF.MEXISTS failed for %s (answering %s): %s", name, fallback, exc)
+            for i in pending:
+                results[i] = fallback
         return results
 
     def rebuild(
@@ -895,15 +946,16 @@ class BloomFilterService:
         keep serving reads, rebuild under a temporary name and :meth:`swap` it in.
 
         On any Redis error during population the method returns ``False`` after
-        logging the failure; the partially populated filter is left in place.
+        logging the failure (or raises, with ``on_error="raise"``); the partially
+        populated filter is left in place.
         """
         try:
             if self.replicate:
                 self.redis.delete(name, self._snapshot_key(name), self._log_key(name))
             else:
                 self.redis.delete(name)
-        except Exception as exc:
-            logger.warning("failed to delete Redis filter %s during rebuild: %s", name, exc)
+        except _REDIS_ERRORS as exc:
+            self._redis_failed(logging.WARNING, "failed to delete Redis filter %s during rebuild: %s", name, exc)
 
         if self.use_mmap:
             self._discard_local(name)
@@ -921,8 +973,8 @@ class BloomFilterService:
             try:
                 last_id = self._write_items(name, chunk) or last_id
                 written += 1
-            except Exception as exc:
-                logger.error("rebuild of %s failed while inserting a chunk: %s", name, exc)
+            except _REDIS_ERRORS as exc:
+                self._redis_failed(logging.ERROR, "rebuild of %s failed while inserting a chunk: %s", name, exc)
                 return False
 
         if entry is not None and self.replicate:
@@ -967,23 +1019,24 @@ class BloomFilterService:
         try:
             self.redis.delete(name, self._snapshot_key(name), self._log_key(name))
             return True
-        except Exception as exc:
-            logger.warning("failed to delete Redis filter %s: %s", name, exc)
+        except _REDIS_ERRORS as exc:
+            self._redis_failed(logging.WARNING, "failed to delete Redis filter %s: %s", name, exc)
             return False
 
     def get_info(self, name: str) -> dict[str, Any]:
         """Return ``{"capacity": int, "inserted": int, "ratio": float}`` for a filter.
 
         A missing filter reports ``ratio`` 1.0 (so "rebuild when ratio is high"
-        logic recreates it); any other Redis error reports 0.0.
+        logic recreates it); any other Redis error reports 0.0 (or raises, with
+        ``on_error="raise"``).
         """
         try:
             info = self.redis.execute_command("BF.INFO", name)
-        except Exception as exc:
+        except _REDIS_ERRORS as exc:
             message = str(exc)
             if "not found" in message or "no such key" in message:
                 return {"capacity": 0, "inserted": 0, "ratio": 1.0}
-            logger.warning("BF.INFO failed for %s: %s", name, message)
+            self._redis_failed(logging.WARNING, "BF.INFO failed for %s: %s", name, message)
             return {"capacity": 0, "inserted": 0, "ratio": 0.0}
 
         info_dict: dict[str, Any] = {}
@@ -1018,8 +1071,8 @@ class BloomFilterService:
         token = uuid.uuid4().hex
         try:
             acquired = bool(self.redis.set(f"lock:{lock_name}", token, nx=True, ex=ttl))
-        except Exception as exc:
-            logger.warning("failed to acquire lock %s: %s", lock_name, exc)
+        except _REDIS_ERRORS as exc:
+            self._redis_failed(logging.WARNING, "failed to acquire lock %s: %s", lock_name, exc)
             return False
         if acquired:
             with self._lock:
@@ -1039,8 +1092,8 @@ class BloomFilterService:
             return False
         try:
             released = bool(self.redis.eval(_RELEASE_LOCK_SCRIPT, 1, f"lock:{lock_name}", token))
-        except Exception as exc:
-            logger.warning("failed to release lock %s: %s", lock_name, exc)
+        except _REDIS_ERRORS as exc:
+            self._redis_failed(logging.WARNING, "failed to release lock %s: %s", lock_name, exc)
             return False
         if not released:
             logger.warning("lock %s had expired or was taken over before release", lock_name)
@@ -1075,7 +1128,8 @@ class BloomFilterService:
                 check.exists(temp_log)
                 has_filter, has_snap, has_log = check.execute()
                 if not has_filter:
-                    raise RuntimeError(f"no such key {temp_name!r}")
+                    logger.error("cannot swap %s -> %s: %s does not exist", temp_name, live_name, temp_name)
+                    return False
                 pipe = self.redis.pipeline(transaction=True)
                 pipe.rename(temp_name, live_name)
                 if has_snap:
@@ -1089,8 +1143,11 @@ class BloomFilterService:
                 pipe.execute()
             else:
                 self.redis.rename(temp_name, live_name)
-        except Exception as exc:
-            logger.error("Redis rename %s -> %s failed: %s", temp_name, live_name, exc)
+        except _REDIS_ERRORS as exc:
+            if "no such key" in str(exc):
+                logger.error("cannot swap %s -> %s: %s does not exist", temp_name, live_name, temp_name)
+                return False
+            self._redis_failed(logging.ERROR, "Redis rename %s -> %s failed: %s", temp_name, live_name, exc)
             return False
 
         if not self.use_mmap:

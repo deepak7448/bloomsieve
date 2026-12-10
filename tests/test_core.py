@@ -434,3 +434,117 @@ class TestFileId:
     def test_ensure_file_id_needs_a_file(self):
         with pytest.raises(RuntimeError):
             BloomFilter(capacity=100, error_rate=0.01)._ensure_file_id()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+class TestFileMode:
+    @pytest.fixture(autouse=True)
+    def permissive_umask(self):
+        old = os.umask(0)
+        yield
+        os.umask(old)
+
+    def test_new_file_is_private_by_default(self, tmp_path):
+        path = str(tmp_path / "private.bloom")
+        BloomFilter(capacity=100, error_rate=0.01, filepath=path).close()
+        assert os.stat(path).st_mode & 0o777 == 0o600
+
+    def test_mode_argument(self, tmp_path):
+        path = str(tmp_path / "group.bloom")
+        BloomFilter(capacity=100, error_rate=0.01, filepath=path, mode=0o660).close()
+        assert os.stat(path).st_mode & 0o777 == 0o660
+
+    def test_reopen_does_not_change_existing_mode(self, tmp_path):
+        path = str(tmp_path / "keep.bloom")
+        BloomFilter(capacity=100, error_rate=0.01, filepath=path, mode=0o640).close()
+        BloomFilter(capacity=100, error_rate=0.01, filepath=path).close()
+        assert os.stat(path).st_mode & 0o777 == 0o640
+
+    def test_recreated_truncated_file_uses_mode(self, tmp_path):
+        path = str(tmp_path / "trunc.bloom")
+        with open(path, "wb") as fh:
+            fh.write(b"xx")
+        BloomFilter(capacity=100, error_rate=0.01, filepath=path, mode=0o640).close()
+        assert os.stat(path).st_mode & 0o777 == 0o640
+
+
+class TestMergeBytes:
+    def test_merge_is_a_union(self, tmp_path):
+        a = BloomFilter(capacity=1000, error_rate=0.01)
+        b = BloomFilter(capacity=1000, error_rate=0.01, filepath=str(tmp_path / "b.bloom"))
+        a.add_many(["x", "y"])
+        b.add_many(["y", "z"])
+        b.merge_bytes(a.to_bytes())
+        assert all(item in b for item in "xyz")
+        expected = bytes(p | q for p, q in zip(a.to_bytes(), b.to_bytes(), strict=True))
+        assert b.to_bytes() == expected
+        b.close()
+
+    def test_merge_spanning_several_blocks(self, monkeypatch):
+        from bloomsieve import core
+
+        monkeypatch.setattr(core, "_MERGE_BLOCK", 7)  # odd size: last block is partial
+        a = BloomFilter(capacity=5000, error_rate=0.01)
+        b = BloomFilter(capacity=5000, error_rate=0.01)
+        a.add_many(f"a{i}" for i in range(2000))
+        b.add_many(f"b{i}" for i in range(2000))
+        expected = bytes(p | q for p, q in zip(a.to_bytes(), b.to_bytes(), strict=True))
+        b.merge_bytes(a.to_bytes())
+        assert b.to_bytes() == expected
+
+    def test_merge_accepts_memoryview_and_bytearray(self):
+        a = BloomFilter(capacity=100, error_rate=0.01)
+        a.add("x")
+        for data in (bytearray(a.to_bytes()), memoryview(a.to_bytes())):
+            b = BloomFilter(capacity=100, error_rate=0.01)
+            b.merge_bytes(data)
+            assert "x" in b
+
+    def test_merge_rejects_wrong_size(self):
+        bf = BloomFilter(capacity=100, error_rate=0.01)
+        with pytest.raises(ValueError):
+            bf.merge_bytes(b"\x00")
+
+
+class TestSaturation:
+    def test_empty_filter(self):
+        bf = BloomFilter(capacity=1000, error_rate=0.01)
+        assert bf.fill_ratio() == 0.0
+        assert bf.approx_count() == 0.0
+
+    def test_fill_ratio_counts_set_bits(self, tmp_path):
+        with BloomFilter(capacity=1000, error_rate=0.01, filepath=str(tmp_path / "f.bloom")) as bf:
+            bf.add("one")
+            set_bits = sum(bin(b).count("1") for b in bf.to_bytes())
+            assert 1 <= set_bits <= bf.k
+            assert bf.fill_ratio() == set_bits / bf.m
+
+    def test_fill_ratio_is_about_half_at_capacity(self):
+        bf = BloomFilter(capacity=10_000, error_rate=0.01)
+        bf.add_many(f"item-{i}" for i in range(10_000))
+        assert 0.45 < bf.fill_ratio() < 0.55
+
+    def test_approx_count_is_close(self):
+        bf = BloomFilter(capacity=10_000, error_rate=0.01)
+        bf.add_many(f"item-{i}" for i in range(6_000))
+        assert abs(bf.approx_count() - 6_000) < 6_000 * 0.05
+
+    def test_saturated_filter(self):
+        bf = BloomFilter(capacity=10, error_rate=0.5)
+        bf.merge_bytes(b"\xff" * bf.byte_size)
+        assert bf.fill_ratio() == 1.0
+        assert bf.approx_count() == float("inf")
+
+    def test_closed_filter_raises(self):
+        bf = BloomFilter(capacity=10, error_rate=0.5)
+        bf.close()
+        with pytest.raises(RuntimeError):
+            bf.fill_ratio()
+
+    def test_estimated_error_rate_near_target_at_capacity(self):
+        bf = BloomFilter(capacity=10_000, error_rate=0.01)
+        assert bf.estimated_error_rate() == 0.0
+        bf.add_many(f"item-{i}" for i in range(10_000))
+        assert 0.005 < bf.estimated_error_rate() < 0.02
+        bf.add_many(f"more-{i}" for i in range(20_000))
+        assert bf.estimated_error_rate() > 0.1

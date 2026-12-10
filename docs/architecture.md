@@ -277,14 +277,20 @@ to Redis until the next `rebuild`.
 | Catch-up with the change log fails | Fall back to Redis until a catch-up succeeds (retried once per `sync_interval`). |
 | Snapshot missing (filter not replicated, or log cap reached) | Fall back to Redis until the filter is rebuilt. |
 | Redis `BF.RESERVE` fails (already exists) | Treated as success; mirror trust unchanged. |
-| Redis `BF.RESERVE` fails (connection/other) | Return `False`, log a warning. |
-| Redis write (script / `BF.ADD` / `BF.MADD`) fails | Return `False`, log a warning; the local mirror is ahead of Redis (only extra false positives). |
-| Redis `BF.EXISTS`/`BF.MEXISTS` fails | Return a conservative `True`, log a warning. |
-| Redis unavailable at all | `BloomFilterService` methods degrade to logged `False`/`True` fallbacks; the standalone `BloomFilter` is unaffected. |
+| Redis `BF.RESERVE` fails (connection/other) | Return `False`, log a warning (`on_error="raise"`: raise). |
+| Redis write (script / `BF.ADD` / `BF.MADD`) fails | Return `False`, log a warning (`on_error="raise"`: raise); the local mirror is ahead of Redis (only extra false positives). |
+| Redis `BF.EXISTS`/`BF.MEXISTS` fails | Return `True` (`on_error="assume_absent"`: `False`; `"raise"`: raise), log a warning. |
+| Redis unavailable at all | `BloomFilterService` methods degrade to logged `False`/`True` fallbacks, or raise with `on_error="raise"`; the standalone `BloomFilter` is unaffected. |
+| Non-Redis exception in a public method (bad item type, bug) | Propagates; only `redis.RedisError` and `OSError` count as Redis failures. |
 
-The `exists` failure policy is deliberately conservative: when Redis is unreachable
-the service returns `True` rather than a potentially incorrect `False`, because
-`False` short-circuits the caller's downstream logic as a definite negative.
+The default `exists` failure policy (`on_error="assume_present"`) is
+conservative: when Redis is unreachable the service returns `True` rather than a
+potentially incorrect `False`, because `False` short-circuits the caller's
+downstream logic as a definite negative. Callers for whom a wrong `True` is the
+costly answer pick `"assume_absent"`; callers who need to know pick `"raise"`.
+Internal background work (catch-up, bootstrap, compaction, mirror files) still
+absorbs every error: when it fails, the mirror stops answering negatives and
+lookups go to Redis, which is always safe.
 
 ## Service locks
 

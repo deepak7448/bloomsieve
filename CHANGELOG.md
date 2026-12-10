@@ -5,6 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `BloomFilter.fill_ratio()`, `approx_count()` and `estimated_error_rate()`, to
+  tell when a filter has gone past its capacity.
+- `BloomFilter(mode=...)` and `BloomFilterService(file_mode=...)` set the
+  permissions of new filter, mirror, state and lock files.
+- `BloomFilterService(on_error=...)`: `"assume_present"` (default, the old
+  behaviour), `"assume_absent"` (failed lookups answer `False`) or `"raise"`
+  (Redis errors propagate, so callers can retry or fail instead of getting a
+  logged `False`).
+- Python 3.14 support.
+
+### Changed
+- New files are created owner-only (`0o600`, before the umask) instead of
+  `0o666`. With a permissive umask, other local users could write bits into a
+  filter and make it answer "possibly present" for anything. Pass `mode=0o660`
+  (or `file_mode=` on the service) to share files within a group. Existing files
+  keep their permissions.
+- `merge_bytes` ORs the bit array in 1 MiB blocks instead of turning the whole
+  array into two huge integers, so merging a large filter no longer needs about
+  three times its size in extra memory. It also accepts any bytes-like object.
+- Public `BloomFilterService` methods treat only `redis.RedisError` and
+  `OSError` as Redis failures. Other exceptions (a bad item type, a bug) now
+  propagate instead of being logged and turned into `True`/`False`.
+- `swap()` from a missing temporary filter logs "does not exist" instead of a
+  generic rename failure (still returns `False`).
+- The license metadata uses the PEP 639 form (`license = "MIT"`); building needs
+  hatchling 1.27 or later.
+- Coverage is no longer part of every `pytest` run; CI passes `--cov` itself, so
+  `pytest-cov` is not needed to run the tests.
+
+### Removed
+- Python 3.9 support (end of life since October 2025).
+
 ## [0.3.0]
 
 ### Fixed

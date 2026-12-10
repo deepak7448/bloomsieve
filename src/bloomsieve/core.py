@@ -10,6 +10,7 @@ persistence.
 from __future__ import annotations
 
 import logging
+import math
 import mmap
 import os
 import struct
@@ -37,16 +38,26 @@ _HEADER_SIZE = _HEADER.size  # 16 bytes: unsigned m (bit count), unsigned k (has
 _FILE_ID_MAGIC = b"BSFILEID"
 _FILE_ID_SIZE = len(_FILE_ID_MAGIC) + 16
 
+#: Default permissions for new filter files.  Owner only, because anyone who can
+#: write the file can set bits and make the filter answer "present" for anything.
+DEFAULT_FILE_MODE = 0o600
 
-def _publish_file(path: str, m: int, k: int, replace: bool) -> bool:
+# merge_bytes, fill_ratio: bytes handled per step.  Large enough to stay at C
+# speed, small enough that a big filter is never copied whole.
+_MERGE_BLOCK = 1 << 20
+
+
+def _publish_file(path: str, m: int, k: int, replace: bool, mode: int = DEFAULT_FILE_MODE) -> bool:
     """Write a complete, zeroed filter file with geometry ``(m, k)`` and move it into place.
+
+    The file is created with permissions ``mode`` (the process umask still applies).
 
     With ``replace=False`` an existing file is never overwritten (the file is
     published with a hard link, which fails atomically if the target exists).
     Returns ``True`` when this call's file is the one now at ``path``.
     """
     tmp_path = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(_HEADER.pack(m, k))
@@ -89,6 +100,11 @@ class BloomFilter:
             ``None``, the filter lives purely in memory and is not persisted.  When the
             file already exists its stored configuration wins over ``capacity`` and
             ``error_rate`` so the same filter can be reopened consistently.
+        mode: Permissions for a newly created file (default ``0o600``, owner only;
+            the umask still applies).  An existing file keeps its permissions.  Use
+            e.g. ``0o660`` to share a filter with processes of other users in the
+            same group.  Anyone who can write the file can make the filter answer
+            "possibly present" for any item.
 
     Attributes:
         m: Size of the bit array.
@@ -131,10 +147,12 @@ class BloomFilter:
         capacity: int,
         error_rate: float,
         filepath: str | None = None,
+        mode: int = DEFAULT_FILE_MODE,
     ):
         self.capacity = capacity
         self.error_rate = error_rate
         self.filepath = filepath
+        self.mode = mode
 
         self.m, self.k = get_optimal_m_k(capacity, error_rate)
         self.byte_size = self.m // 8
@@ -194,7 +212,7 @@ class BloomFilter:
 
     def _publish_new_file(self, replace: bool) -> bool:
         assert self.filepath is not None
-        return _publish_file(self.filepath, self.m, self.k, replace)
+        return _publish_file(self.filepath, self.m, self.k, replace, self.mode)
 
     def _load_existing_file(self) -> None:
         self._file = open(self.filepath, "r+b")
@@ -412,12 +430,65 @@ class BloomFilter:
             raise ValueError(f"expected {self.byte_size} bytes of bit array, got {len(data)}")
         buf = self._live_buffer()
         off, size = self._offset, self.byte_size
+        src = memoryview(data).cast("B")
         self._acquire_write()
         try:
-            merged = int.from_bytes(buf[off : off + size], "little") | int.from_bytes(data, "little")
-            buf[off : off + size] = merged.to_bytes(size, "little")
+            # OR block by block: a big filter is never held as one huge integer.
+            for start in range(0, size, _MERGE_BLOCK):
+                end = min(start + _MERGE_BLOCK, size)
+                n = end - start
+                merged = int.from_bytes(buf[off + start : off + end], "little") | int.from_bytes(
+                    src[start:end], "little"
+                )
+                buf[off + start : off + end] = merged.to_bytes(n, "little")
         finally:
             self._release_write()
+
+    def _count_set_bits(self) -> int:
+        buf = self._live_buffer()
+        off, size = self._offset, self.byte_size
+        return sum(
+            int.from_bytes(buf[off + start : off + min(start + _MERGE_BLOCK, size)], "little").bit_count()
+            for start in range(0, size, _MERGE_BLOCK)
+        )
+
+    def fill_ratio(self) -> float:
+        """Return the fraction of bits that are set (0.0-1.0).
+
+        A filter filled to its ``capacity`` with the optimal ``k`` is about half
+        full.  Well above 0.5 the false-positive rate climbs past ``error_rate``;
+        that is the time to :meth:`clear` and refill, or move to a larger filter.
+        Reads the whole bit array, so call it occasionally, not per item.
+
+        Raises:
+            RuntimeError: If the filter has been closed.
+        """
+        return self._count_set_bits() / self.m
+
+    def approx_count(self) -> float:
+        """Estimate how many distinct items have been added.
+
+        Uses the Swamidass-Baldi estimate ``-(m / k) * ln(1 - X / m)``, where ``X``
+        is the number of set bits.  Returns ``inf`` when every bit is set.  Reads
+        the whole bit array, so call it occasionally, not per item.
+
+        Raises:
+            RuntimeError: If the filter has been closed.
+        """
+        set_bits = self._count_set_bits()
+        if set_bits >= self.m:
+            return math.inf
+        return -(self.m / self.k) * math.log1p(-set_bits / self.m)
+
+    def estimated_error_rate(self) -> float:
+        """Return the current false-positive probability, ``fill_ratio() ** k``.
+
+        Compare it with ``error_rate`` to see whether the filter is past capacity.
+
+        Raises:
+            RuntimeError: If the filter has been closed.
+        """
+        return self.fill_ratio() ** self.k
 
     def clear(self) -> None:
         """Reset all bits to zero.
