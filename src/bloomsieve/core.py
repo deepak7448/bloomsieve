@@ -36,6 +36,14 @@ except ImportError:  # only Windows has msvcrt
 # process through its 10 internal one-second retries.
 _LOCK_BUSY = {errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)}
 
+# Windows: the byte that writers lock.  Windows byte-range locks are mandatory: a
+# read whose requested range covers a byte locked through another handle fails.
+# A buffered read asks for a whole buffer, so the byte must be far beyond any read
+# anyone makes, including older bloomsieve versions and other tools.  Locking past
+# the end of a file is allowed and does not grow it, and a fixed offset is the
+# same for every process whatever the file's header says.
+_WINDOWS_LOCK_OFFSET = 1 << 62
+
 logger = logging.getLogger(__name__)
 
 # Format 1, written by every release so far: 16 bytes, unsigned m (bit count) and
@@ -176,8 +184,8 @@ class BloomFilter:
     Concurrency:
         Writes (:meth:`add`, :meth:`add_many`, :meth:`clear`) are serialised with an
         internal thread lock and, for file-backed filters, an exclusive lock on the
-        file (``flock`` on POSIX, ``msvcrt.locking`` of one byte past the data on
-        Windows).  Several threads, and several processes mapping the same file,
+        file (``flock`` on POSIX, ``msvcrt.locking`` of one byte far past the data
+        on Windows).  Several threads, and several processes mapping the same file,
         can therefore add concurrently without losing bits.  Lookups take no lock:
         bits are only ever set (outside :meth:`clear`), so a lookup can at worst
         miss an add that is still in flight.
@@ -259,7 +267,9 @@ class BloomFilter:
         return _publish_file(self.filepath, self.m, self.k, replace, self.mode)
 
     def _load_existing_file(self) -> None:
-        self._file = open(self.filepath, "r+b")
+        # Unbuffered, so every read requests exactly the bytes it needs (see
+        # _WINDOWS_LOCK_OFFSET).
+        self._file = open(self.filepath, "r+b", buffering=0)
         try:
             self._file.seek(0)
             raw = self._file.read(_HEADER_V2.size)
@@ -378,14 +388,9 @@ class BloomFilter:
             self._lock.release()
 
     def _windows_lock(self, mode: int) -> None:
-        """Lock or unlock one byte just past the file's data (header, bits, trailer).
-
-        Windows byte-range locks are mandatory: locking the header would make other
-        processes fail to read it.  Locking past the end of the file is allowed, and
-        every process computes the same position from the header.
-        """
+        """Lock or unlock the byte at ``_WINDOWS_LOCK_OFFSET``, far past the file's data."""
         assert self._lock_fd is not None
-        os.lseek(self._lock_fd, self.total_size + _FILE_ID_SIZE, os.SEEK_SET)
+        os.lseek(self._lock_fd, _WINDOWS_LOCK_OFFSET, os.SEEK_SET)
         while True:
             try:
                 msvcrt.locking(self._lock_fd, mode, 1)

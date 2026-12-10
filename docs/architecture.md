@@ -97,12 +97,15 @@ big-integer multiplication; `get_hash_indices` exposes the reference formula.
 - **Lookups** take no lock. Bits only ever go from 0 to 1 (outside `clear`), so a
   concurrent lookup can at worst miss an add that has not finished yet.
 - The file lock is `flock` on POSIX. Windows has no `flock`; there the writer
-  locks one byte just past the file's data with `msvcrt.locking`, through its own
-  unbuffered handle. Windows byte-range locks are mandatory, so locking the header
-  would make other processes fail to read it; past the end of the file nothing is
-  ever read, and every process computes the same position from the header.
-  `LK_LOCK` gives up after about 10 seconds, so the writer keeps retrying while
-  another process holds the lock.
+  locks one byte at offset 2^62 with `msvcrt.locking`, through its own handle.
+  Windows byte-range locks are mandatory: a read fails if its *requested* range
+  covers a byte locked through another handle, and a buffered read requests a
+  whole buffer. So the locked byte must be far beyond any read anyone makes
+  (older versions and other tools included); locking past the end of a file is
+  allowed and does not grow it. The filter's own file handle is unbuffered, so
+  its header and trailer reads request exactly the bytes they need. `LK_LOCK`
+  gives up after about 10 seconds, so the writer keeps retrying while another
+  process holds the lock.
 - Do not `close()` a filter while other threads are still using it.
 
 ## Service structure
