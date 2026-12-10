@@ -3,6 +3,7 @@ import os
 from unittest.mock import MagicMock
 
 import pytest
+from redis.exceptions import ConnectionError, ResponseError
 
 from bloomsieve import BloomFilterService
 
@@ -19,7 +20,7 @@ class FakeBloomRedis:
         self.calls.append(cmd)
         if cmd == "BF.RESERVE":
             if name in self.filters:
-                raise Exception("ERR item exists")
+                raise ResponseError("ERR item exists")
             self.filters[name] = set()
             return "OK"
         if cmd == "BF.ADD":
@@ -42,7 +43,7 @@ class FakeBloomRedis:
 
     def rename(self, src, dst):
         if src not in self.filters:
-            raise Exception("ERR no such key")
+            raise ResponseError("ERR no such key")
         self.filters[dst] = self.filters.pop(src)
         return True
 
@@ -100,11 +101,11 @@ class TestCreateFilter:
         service.redis.execute_command.assert_called_with("BF.RESERVE", "test_filter", "0.01", "5000", "EXPANSION", "2")
 
     def test_already_exists_is_success(self, service):
-        service.redis.execute_command.side_effect = Exception("ERR item exists")
+        service.redis.execute_command.side_effect = ResponseError("ERR item exists")
         assert service.create_filter("test_filter") is True
 
     def test_failure_returns_false_and_logs(self, service, caplog):
-        service.redis.execute_command.side_effect = Exception("Connection Refused")
+        service.redis.execute_command.side_effect = ConnectionError("Connection Refused")
         with caplog.at_level(logging.WARNING):
             assert service.create_filter("test_filter") is False
         assert "BF.RESERVE failed" in caplog.text
@@ -122,7 +123,7 @@ class TestAdd:
         service.redis.execute_command.assert_called_with("BF.ADD", "test_filter", "test_item")
 
     def test_add_redis_failure_returns_false_and_logs(self, service, caplog):
-        service.redis.execute_command.side_effect = Exception("Connection Refused")
+        service.redis.execute_command.side_effect = ConnectionError("Connection Refused")
         with caplog.at_level(logging.WARNING):
             assert service.add("test_filter", "test_item") is False
         assert "BF.ADD failed" in caplog.text
@@ -140,7 +141,7 @@ class TestAdd:
         service.redis.pipeline.assert_not_called()
 
     def test_add_many_failure_returns_false(self, service, caplog):
-        service.redis.pipeline.return_value.execute.side_effect = Exception("boom")
+        service.redis.pipeline.return_value.execute.side_effect = ConnectionError("boom")
         with caplog.at_level(logging.WARNING):
             assert service.add_many("users", ["a"]) is False
         assert "BF.MADD failed" in caplog.text
@@ -157,7 +158,7 @@ class TestExists:
         assert service.exists("test_filter", "hello") is False
 
     def test_redis_failure_falls_back_to_true_and_logs(self, service, caplog):
-        service.redis.execute_command.side_effect = Exception("Connection Refused")
+        service.redis.execute_command.side_effect = ConnectionError("Connection Refused")
         with caplog.at_level(logging.WARNING):
             assert service.exists("test_filter", "hello") is True
         assert "BF.EXISTS failed" in caplog.text
@@ -177,7 +178,7 @@ class TestExists:
         assert fake.calls == []
 
     def test_exists_many_redis_failure_is_conservative(self, service, caplog):
-        service.redis.pipeline.return_value.execute.side_effect = Exception("down")
+        service.redis.pipeline.return_value.execute.side_effect = ConnectionError("down")
         with caplog.at_level(logging.WARNING):
             assert service.exists_many("users", ["a", "b"]) == [True, True]
         assert "BF.MEXISTS failed" in caplog.text
@@ -242,7 +243,7 @@ class TestCorePromise:
         # Regression (seen on GitHub Actions): the file system gave the recreated,
         # empty file the old inode number, so an inode-based marker trusted it and
         # exists() answered "absent" for an item that is present.
-        monkeypatch.setattr("bloomsieve.redis_service._file_identity", lambda st: "1:42")
+        monkeypatch.setattr("bloomsieve._mirror.file_identity", lambda st: "1:42")
         mirrored.create_filter("users")
         mirrored.add("users", "alice")
         mirrored.close()
@@ -330,7 +331,7 @@ class TestMmap:
         def broken_init(*args, **kwargs):
             raise OSError("cannot open backing file")
 
-        monkeypatch.setattr("bloomsieve.redis_service.BloomFilter", broken_init)
+        monkeypatch.setattr("bloomsieve._mirror.BloomFilter", broken_init)
         service.redis.execute_command.return_value = 1
         with caplog.at_level(logging.WARNING):
             assert service.exists("users", "anything") is True
@@ -372,7 +373,7 @@ class TestRebuild:
         assert madd == [("BF.MADD", "test_filter", "")]  # None skipped, "" is a real item
 
     def test_rebuild_returns_false_when_reserve_fails(self, service, caplog):
-        service.redis.execute_command.side_effect = Exception("Connection Refused")
+        service.redis.execute_command.side_effect = ConnectionError("Connection Refused")
         with caplog.at_level(logging.ERROR):
             assert service.rebuild("test_filter", ["a"]) is False
         assert "could not reserve" in caplog.text
@@ -380,7 +381,7 @@ class TestRebuild:
     def test_rebuild_returns_false_when_insert_fails(self, service, caplog):
         def fail_on_madd(cmd, *args):
             if cmd == "BF.MADD":
-                raise Exception("boom")
+                raise ConnectionError("boom")
             return "OK"
 
         service.redis.execute_command.side_effect = fail_on_madd
@@ -406,10 +407,10 @@ class TestSwap:
 
     def test_swap_returns_false_when_redis_rename_fails(self, service, monkeypatch, caplog):
         service.use_mmap = True
-        service.redis.rename.side_effect = Exception("ERR no such key")
+        service.redis.rename.side_effect = ConnectionError("down")
         replaced = []
         monkeypatch.setattr(
-            "bloomsieve.redis_service.os.replace",
+            "bloomsieve._mirror.os.replace",
             lambda src, dst: replaced.append((src, dst)),
         )
         with caplog.at_level(logging.ERROR):
@@ -432,7 +433,7 @@ class TestSwap:
     def test_swap_reports_failure_when_local_replace_fails(self, mirrored, fake, monkeypatch, caplog):
         mirrored.create_filter("bloom:live")
         mirrored.rebuild("bloom:temp", ["new"])
-        monkeypatch.setattr("bloomsieve.redis_service.os.replace", _raising_replace)
+        monkeypatch.setattr("bloomsieve._mirror.os.replace", _raising_replace)
         with caplog.at_level(logging.ERROR):
             assert mirrored.swap("bloom:temp", "bloom:live") is False
         assert "failed after Redis rename succeeded" in caplog.text
@@ -473,11 +474,11 @@ class TestInfoAndLocks:
         assert info["ratio"] == 0.25
 
     def test_get_info_not_found_ratio_one(self, service):
-        service.redis.execute_command.side_effect = Exception("no such key")
+        service.redis.execute_command.side_effect = ResponseError("no such key")
         assert service.get_info("test_filter")["ratio"] == 1.0
 
     def test_get_info_redis_errors_ratio_zero(self, service, caplog):
-        service.redis.execute_command.side_effect = Exception("Connection Refused")
+        service.redis.execute_command.side_effect = ConnectionError("Connection Refused")
         with caplog.at_level(logging.WARNING):
             info = service.get_info("test_filter")
         assert info["ratio"] == 0.0
@@ -499,7 +500,7 @@ class TestInfoAndLocks:
         assert kwargs == {"nx": True, "ex": 300}
 
     def test_acquire_lock_failure(self, service, caplog):
-        service.redis.set.side_effect = Exception("boom")
+        service.redis.set.side_effect = ConnectionError("boom")
         with caplog.at_level(logging.WARNING):
             assert service.acquire_lock("rebuild_users") is False
         assert "failed to acquire lock" in caplog.text
@@ -529,7 +530,7 @@ class TestInfoAndLocks:
 
     def test_release_lock_failure(self, service, caplog):
         service.redis.set.return_value = True
-        service.redis.eval.side_effect = Exception("boom")
+        service.redis.eval.side_effect = ConnectionError("boom")
         service.acquire_lock("rebuild_users")
         with caplog.at_level(logging.WARNING):
             assert service.release_lock("rebuild_users") is False
@@ -552,7 +553,7 @@ class TestDeleteAndKeys:
         assert not os.path.exists(path + ".synced")
 
     def test_delete_filter_redis_failure(self, service, caplog):
-        service.redis.delete.side_effect = Exception("down")
+        service.redis.delete.side_effect = ConnectionError("down")
         with caplog.at_level(logging.WARNING):
             assert service.delete_filter("users") is False
         assert "failed to delete Redis filter" in caplog.text
@@ -589,3 +590,145 @@ def _slot(key: str) -> int:
         if end > start + 1:
             key = key[start + 1 : end]
     return _crc16(key.encode()) % 16384
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+class TestMirrorFileMode:
+    @pytest.fixture(autouse=True)
+    def permissive_umask(self):
+        old = os.umask(0)
+        yield
+        os.umask(old)
+
+    def test_mirror_and_marker_default_to_owner_only(self, fake, tmp_path):
+        svc = BloomFilterService(fake, 1000, 0.01, use_mmap=True, mmap_dir=str(tmp_path), replicate=False)
+        svc.create_filter("users")
+        svc.add("users", "alice")
+        svc.close()
+        files = sorted(os.listdir(tmp_path))
+        assert any(f.endswith(".bloom") for f in files)
+        for f in files:
+            assert os.stat(tmp_path / f).st_mode & 0o777 == 0o600, f
+
+    def test_file_mode_argument(self, fake, tmp_path):
+        svc = BloomFilterService(
+            fake, 1000, 0.01, use_mmap=True, mmap_dir=str(tmp_path), replicate=False, file_mode=0o660
+        )
+        svc.create_filter("users")
+        svc.add("users", "alice")
+        svc.close()
+        for f in os.listdir(tmp_path):
+            assert os.stat(tmp_path / f).st_mode & 0o777 == 0o660, f
+
+
+def _down_service(tmp_path, on_error, **kwargs):
+    """A service whose every Redis call fails with a connection error."""
+    client = MagicMock()
+    down = ConnectionError("down")
+    client.execute_command.side_effect = down
+    client.pipeline.return_value.execute.side_effect = down
+    for method in ("delete", "rename", "set", "eval"):
+        getattr(client, method).side_effect = down
+    kwargs.setdefault("replicate", False)
+    return BloomFilterService(client, 1000, 0.01, mmap_dir=str(tmp_path), on_error=on_error, **kwargs)
+
+
+class TestOnError:
+    def test_unknown_value_rejected(self, tmp_path):
+        with pytest.raises(ValueError, match="on_error"):
+            BloomFilterService(MagicMock(), on_error="ignore", replicate=False)
+
+    def test_default_is_assume_present(self, tmp_path):
+        svc = _down_service(tmp_path, "assume_present")
+        assert svc.exists("f", "x") is True
+        assert svc.exists_many("f", ["x", "y"]) == [True, True]
+        assert svc.add("f", "x") is False
+        assert svc.add_many("f", ["x"]) is False
+        assert BloomFilterService(MagicMock(), replicate=False).on_error == "assume_present"
+
+    def test_assume_absent(self, tmp_path):
+        svc = _down_service(tmp_path, "assume_absent")
+        assert svc.exists("f", "x") is False
+        assert svc.exists_many("f", ["x", "y"]) == [False, False]
+        assert svc.add("f", "x") is False
+
+    def test_assume_absent_keeps_local_answers(self, fake, tmp_path):
+        svc = BloomFilterService(
+            fake, 1000, 0.01, use_mmap=True, mmap_dir=str(tmp_path), replicate=False, on_error="assume_absent"
+        )
+        svc.create_filter("f")
+        svc.add("f", "present")
+        fake.execute_command = MagicMock(side_effect=ConnectionError("down"))
+        fake.pipeline = MagicMock()
+        fake.pipeline.return_value.execute.side_effect = ConnectionError("down")
+        # "present" needs Redis to confirm, so it falls back; "absent" is a local negative.
+        assert svc.exists_many("f", ["present", "absent"]) == [False, False]
+        assert svc.exists("f", "absent") is False
+        svc.close()
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda s: s.add("f", "x"),
+            lambda s: s.add_many("f", ["x", "y"]),
+            lambda s: s.exists("f", "x"),
+            lambda s: s.exists_many("f", ["x"]),
+            lambda s: s.create_filter("f"),
+            lambda s: s.delete_filter("f"),
+            lambda s: s.get_info("f"),
+            lambda s: s.load_ratio("f"),
+            lambda s: s.acquire_lock("l"),
+            lambda s: s.rebuild("f", ["x"]),
+            lambda s: s.swap("tmp", "live"),
+        ],
+    )
+    def test_raise_propagates_redis_errors(self, tmp_path, call):
+        svc = _down_service(tmp_path, "raise")
+        with pytest.raises(ConnectionError):
+            call(svc)
+
+    def test_raise_on_release_lock(self, tmp_path):
+        svc = _down_service(tmp_path, "raise")
+        svc.redis.set.side_effect = None
+        svc.redis.set.return_value = True
+        assert svc.acquire_lock("l")
+        with pytest.raises(ConnectionError):
+            svc.release_lock("l")
+
+    def test_raise_mode_still_treats_expected_replies_as_answers(self, tmp_path):
+        svc = _down_service(tmp_path, "raise")
+        svc.redis.execute_command.side_effect = ResponseError("ERR item exists")
+        assert svc.create_filter("f") is True
+        svc.redis.execute_command.side_effect = ResponseError("ERR not found")
+        assert svc.get_info("f")["ratio"] == 1.0
+        svc.redis.rename.side_effect = ResponseError("ERR no such key")
+        assert svc.swap("tmp", "live") is False
+
+    def test_swap_missing_temp_is_false_with_replication(self, tmp_path):
+        svc = _down_service(tmp_path, "raise", replicate=True)
+        svc.redis.pipeline.return_value.execute.side_effect = None
+        svc.redis.pipeline.return_value.execute.return_value = [0, 0, 0]
+        assert svc.swap("tmp", "live") is False
+
+    @pytest.mark.parametrize("on_error", ["assume_present", "assume_absent"])
+    def test_non_redis_errors_are_not_swallowed(self, tmp_path, on_error):
+        svc = _down_service(tmp_path, on_error)
+        svc.redis.execute_command.side_effect = TypeError("bug in caller code")
+        with pytest.raises(TypeError):
+            svc.exists("f", "x")
+        with pytest.raises(TypeError):
+            svc.add("f", "x")
+
+    def test_os_errors_count_as_redis_failures(self, tmp_path):
+        svc = _down_service(tmp_path, "assume_present")
+        svc.redis.execute_command.side_effect = TimeoutError("socket timed out")
+        assert svc.exists("f", "x") is True
+
+
+def test_old_import_location_still_works():
+    from bloomsieve import AsyncBloomFilterService
+    from bloomsieve.redis_service import AsyncBloomFilterService as OldAsync
+    from bloomsieve.redis_service import BloomFilterService as Old
+
+    assert Old is BloomFilterService
+    assert OldAsync is AsyncBloomFilterService

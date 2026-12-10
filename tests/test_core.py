@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import logging
 import multiprocessing
@@ -337,9 +338,8 @@ class TestConcurrency:
 
     def test_processes_sharing_one_file_lose_no_items(self, tmp_path):
         # Regression: unlocked read-modify-write of shared bytes lost bits.
-        if not hasattr(os, "fork"):
-            pytest.skip("needs fork")
-        ctx = multiprocessing.get_context("fork")
+        # fork where available (fast); spawn on Windows, so the msvcrt lock is tested there.
+        ctx = multiprocessing.get_context("fork" if hasattr(os, "fork") else "spawn")
         paths = [str(tmp_path / f"t{t}.bloom") for t in range(40)]
         for p in paths:
             BloomFilter(capacity=300, error_rate=0.3, filepath=p).close()
@@ -434,3 +434,319 @@ class TestFileId:
     def test_ensure_file_id_needs_a_file(self):
         with pytest.raises(RuntimeError):
             BloomFilter(capacity=100, error_rate=0.01)._ensure_file_id()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+class TestFileMode:
+    @pytest.fixture(autouse=True)
+    def permissive_umask(self):
+        old = os.umask(0)
+        yield
+        os.umask(old)
+
+    def test_new_file_is_private_by_default(self, tmp_path):
+        path = str(tmp_path / "private.bloom")
+        BloomFilter(capacity=100, error_rate=0.01, filepath=path).close()
+        assert os.stat(path).st_mode & 0o777 == 0o600
+
+    def test_mode_argument(self, tmp_path):
+        path = str(tmp_path / "group.bloom")
+        BloomFilter(capacity=100, error_rate=0.01, filepath=path, mode=0o660).close()
+        assert os.stat(path).st_mode & 0o777 == 0o660
+
+    def test_reopen_does_not_change_existing_mode(self, tmp_path):
+        path = str(tmp_path / "keep.bloom")
+        BloomFilter(capacity=100, error_rate=0.01, filepath=path, mode=0o640).close()
+        BloomFilter(capacity=100, error_rate=0.01, filepath=path).close()
+        assert os.stat(path).st_mode & 0o777 == 0o640
+
+    def test_recreated_truncated_file_uses_mode(self, tmp_path):
+        path = str(tmp_path / "trunc.bloom")
+        with open(path, "wb") as fh:
+            fh.write(b"xx")
+        BloomFilter(capacity=100, error_rate=0.01, filepath=path, mode=0o640).close()
+        assert os.stat(path).st_mode & 0o777 == 0o640
+
+
+class TestMergeBytes:
+    def test_merge_is_a_union(self, tmp_path):
+        a = BloomFilter(capacity=1000, error_rate=0.01)
+        b = BloomFilter(capacity=1000, error_rate=0.01, filepath=str(tmp_path / "b.bloom"))
+        a.add_many(["x", "y"])
+        b.add_many(["y", "z"])
+        b.merge_bytes(a.to_bytes())
+        assert all(item in b for item in "xyz")
+        expected = bytes(p | q for p, q in zip(a.to_bytes(), b.to_bytes(), strict=True))
+        assert b.to_bytes() == expected
+        b.close()
+
+    def test_merge_spanning_several_blocks(self, monkeypatch):
+        from bloomsieve import core
+
+        monkeypatch.setattr(core, "_MERGE_BLOCK", 7)  # odd size: last block is partial
+        a = BloomFilter(capacity=5000, error_rate=0.01)
+        b = BloomFilter(capacity=5000, error_rate=0.01)
+        a.add_many(f"a{i}" for i in range(2000))
+        b.add_many(f"b{i}" for i in range(2000))
+        expected = bytes(p | q for p, q in zip(a.to_bytes(), b.to_bytes(), strict=True))
+        b.merge_bytes(a.to_bytes())
+        assert b.to_bytes() == expected
+
+    def test_merge_accepts_memoryview_and_bytearray(self):
+        a = BloomFilter(capacity=100, error_rate=0.01)
+        a.add("x")
+        for data in (bytearray(a.to_bytes()), memoryview(a.to_bytes())):
+            b = BloomFilter(capacity=100, error_rate=0.01)
+            b.merge_bytes(data)
+            assert "x" in b
+
+    def test_merge_rejects_wrong_size(self):
+        bf = BloomFilter(capacity=100, error_rate=0.01)
+        with pytest.raises(ValueError):
+            bf.merge_bytes(b"\x00")
+
+
+class TestSaturation:
+    def test_empty_filter(self):
+        bf = BloomFilter(capacity=1000, error_rate=0.01)
+        assert bf.fill_ratio() == 0.0
+        assert bf.approx_count() == 0.0
+
+    def test_fill_ratio_counts_set_bits(self, tmp_path):
+        with BloomFilter(capacity=1000, error_rate=0.01, filepath=str(tmp_path / "f.bloom")) as bf:
+            bf.add("one")
+            set_bits = sum(bin(b).count("1") for b in bf.to_bytes())
+            assert 1 <= set_bits <= bf.k
+            assert bf.fill_ratio() == set_bits / bf.m
+
+    def test_fill_ratio_is_about_half_at_capacity(self):
+        bf = BloomFilter(capacity=10_000, error_rate=0.01)
+        bf.add_many(f"item-{i}" for i in range(10_000))
+        assert 0.45 < bf.fill_ratio() < 0.55
+
+    def test_approx_count_is_close(self):
+        bf = BloomFilter(capacity=10_000, error_rate=0.01)
+        bf.add_many(f"item-{i}" for i in range(6_000))
+        assert abs(bf.approx_count() - 6_000) < 6_000 * 0.05
+
+    def test_saturated_filter(self):
+        bf = BloomFilter(capacity=10, error_rate=0.5)
+        bf.merge_bytes(b"\xff" * bf.byte_size)
+        assert bf.fill_ratio() == 1.0
+        assert bf.approx_count() == float("inf")
+
+    def test_closed_filter_raises(self):
+        bf = BloomFilter(capacity=10, error_rate=0.5)
+        bf.close()
+        with pytest.raises(RuntimeError):
+            bf.fill_ratio()
+
+    def test_estimated_error_rate_near_target_at_capacity(self):
+        bf = BloomFilter(capacity=10_000, error_rate=0.01)
+        assert bf.estimated_error_rate() == 0.0
+        bf.add_many(f"item-{i}" for i in range(10_000))
+        assert 0.005 < bf.estimated_error_rate() < 0.02
+        bf.add_many(f"more-{i}" for i in range(20_000))
+        assert bf.estimated_error_rate() > 0.1
+
+
+class TestHeaderV2:
+    """Format 2: b"BLMS", version, hash id, m, k.  Read now; still written as format 1."""
+
+    V2 = struct.Struct("<4sHHQQ")
+
+    def make_v2(self, path, m=960, k=7, version=2, hash_id=0, trailer=True):
+        from bloomsieve.core import _FILE_ID_MAGIC
+
+        with open(path, "wb") as fh:
+            fh.write(self.V2.pack(b"BLMS", version, hash_id, m, k))
+            fh.write(bytes(m // 8))
+            if trailer:
+                fh.write(_FILE_ID_MAGIC + os.urandom(16))
+
+    def test_new_files_still_use_format_1(self, tmp_path):
+        path = str(tmp_path / "f1.bloom")
+        with BloomFilter(capacity=100, error_rate=0.01, filepath=path) as bf:
+            assert bf.format_version == 1
+            assert header_of(path) == (bf.m, bf.k)
+        with open(path, "rb") as fh:
+            assert not fh.read(4).startswith(b"BLMS")
+
+    def test_reads_and_writes_a_format_2_file(self, tmp_path):
+        path = str(tmp_path / "f2.bloom")
+        self.make_v2(path)
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            assert bf.format_version == 2
+            assert (bf.m, bf.k) == (960, 7)  # the stored geometry wins
+            assert bf.file_id is not None
+            bf.add_many(["alice", "bob", b"\x00\xff"])
+            bits = bf.to_bytes()
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            assert "alice" in bf and "bob" in bf and "carol" not in bf
+        # Same bits as a format 1 filter with the same geometry (the golden layout).
+        reference = BloomFilter(capacity=100, error_rate=0.01)
+        reference.add_many(["alice", "bob", b"\x00\xff"])
+        assert bits == reference.to_bytes()
+        with open(path, "rb") as fh:
+            assert self.V2.unpack(fh.read(self.V2.size)) == (b"BLMS", 2, 0, 960, 7)
+
+    def test_clear_keeps_the_format_2_header(self, tmp_path):
+        path = str(tmp_path / "clear.bloom")
+        self.make_v2(path)
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            bf.add("x")
+            bf.clear()
+            assert "x" not in bf
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            assert bf.format_version == 2 and (bf.m, bf.k) == (960, 7)
+
+    def test_format_2_file_without_trailer_gets_an_id(self, tmp_path):
+        path = str(tmp_path / "noid.bloom")
+        self.make_v2(path, trailer=False)
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            assert bf.file_id is None
+            new_id = bf._ensure_file_id()
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            assert bf.file_id == new_id
+
+    @pytest.mark.parametrize("version,hash_id,match", [(3, 0, "format version 3"), (2, 1, "hash function 1")])
+    def test_unknown_version_or_hash_is_rejected(self, tmp_path, version, hash_id, match):
+        path = str(tmp_path / "future.bloom")
+        self.make_v2(path, version=version, hash_id=hash_id)
+        with pytest.raises(BloomFilterFileError, match=match):
+            BloomFilter(capacity=5, error_rate=0.5, filepath=path)
+
+    def test_truncated_format_2_header_is_rejected(self, tmp_path):
+        path = str(tmp_path / "short.bloom")
+        with open(path, "wb") as fh:
+            fh.write(self.V2.pack(b"BLMS", 2, 0, 960, 7)[:20])
+        with pytest.raises(BloomFilterFileError):
+            BloomFilter(capacity=5, error_rate=0.5, filepath=path)
+
+    def test_format_2_is_rejected_by_the_format_1_check(self, tmp_path):
+        # What bloomsieve 0.3 does with a format 2 file: read 16 bytes as (m, k)
+        # and validate them.  It must refuse, never read the file as bits.
+        path = str(tmp_path / "f2.bloom")
+        self.make_v2(path)
+        m, k = header_of(path)
+        size = os.path.getsize(path)
+        assert not (m >= 8 and m % 8 == 0 and 1 <= k <= MAX_HASHES and 16 + m // 8 <= size)
+
+    def test_magic_cannot_start_a_valid_format_1_header(self):
+        m = int.from_bytes(b"BLMS", "little")  # low 32 bits of m if a format 1 file began with it
+        assert m % 8 != 0  # format 1 requires m % 8 == 0, so the formats cannot be confused
+
+
+class FakeMsvcrt:
+    """Records msvcrt.locking calls; can pretend another process holds the lock."""
+
+    LK_LOCK, LK_UNLCK = 1, 0
+
+    def __init__(self, busy_attempts=0, error=None):
+        self.calls = []
+        self.busy_attempts = busy_attempts
+        self.error = error
+
+    def locking(self, fd, mode, nbytes):
+        position = os.lseek(fd, 0, os.SEEK_CUR)
+        self.calls.append((mode, position, nbytes))
+        if mode == self.LK_LOCK:
+            if self.error is not None:
+                raise self.error
+            if self.busy_attempts:
+                self.busy_attempts -= 1
+                # What LK_LOCK raises after its 10 internal one-second retries.
+                raise OSError(errno.EDEADLOCK, "Resource deadlock avoided")
+
+
+class TestWindowsLock:
+    """The Windows (msvcrt) write lock, driven through a stand-in on any OS."""
+
+    @pytest.fixture
+    def fake(self, monkeypatch):
+        from bloomsieve import core
+
+        fake = FakeMsvcrt()
+        monkeypatch.setattr(core, "fcntl", None)
+        monkeypatch.setattr(core, "msvcrt", fake)
+        return fake
+
+    def test_writes_lock_one_byte_well_past_the_data(self, fake, tmp_path):
+        from bloomsieve.core import _WINDOWS_LOCK_GAP
+
+        path = str(tmp_path / "w.bloom")
+        with BloomFilter(capacity=100, error_rate=0.01, filepath=path) as bf:
+            fake.calls.clear()
+            bf.add("x")
+            bf.add_many(["y", "z"])
+            bf.clear()
+            offset = bf.total_size + FILE_ID_SIZE + _WINDOWS_LOCK_GAP
+        lock = (FakeMsvcrt.LK_LOCK, offset, 1)
+        unlock = (FakeMsvcrt.LK_UNLCK, offset, 1)
+        assert fake.calls == [lock, unlock] * 3
+        # Windows locks are mandatory, so the byte must lie beyond any read anyone
+        # makes, buffered ones included (Python's largest default buffer is 128 KiB),
+        # yet close enough to the data that every filesystem accepts the position.
+        assert _WINDOWS_LOCK_GAP >= 1 << 24
+
+    def test_waits_while_another_process_holds_the_lock(self, fake, tmp_path):
+        with BloomFilter(capacity=100, error_rate=0.01, filepath=str(tmp_path / "busy.bloom")) as bf:
+            fake.calls.clear()
+            fake.busy_attempts = 2
+            assert bf.add("x") is True
+            modes = [mode for mode, _, _ in fake.calls]
+            assert modes == [FakeMsvcrt.LK_LOCK] * 3 + [FakeMsvcrt.LK_UNLCK]
+            assert "x" in bf
+
+    def test_other_lock_errors_propagate_and_release_the_thread_lock(self, fake, tmp_path):
+        with BloomFilter(capacity=100, error_rate=0.01, filepath=str(tmp_path / "err.bloom")) as bf:
+            fake.error = OSError(errno.EBADF, "Bad file descriptor")
+            with pytest.raises(OSError, match="Bad file descriptor"):
+                bf.add("x")
+            fake.error = None
+            assert bf.add("x") is True  # the thread lock was released
+
+    def test_in_memory_filters_take_no_file_lock(self, fake):
+        bf = BloomFilter(capacity=100, error_rate=0.01)
+        bf.add("x")
+        assert fake.calls == []
+
+    def test_format_2_file_uses_its_own_size(self, fake, tmp_path):
+        from bloomsieve.core import _WINDOWS_LOCK_GAP
+
+        path = str(tmp_path / "v2.bloom")
+        TestHeaderV2().make_v2(path)
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            fake.calls.clear()
+            bf.add("x")
+            assert fake.calls[0][1] == 24 + 960 // 8 + FILE_ID_SIZE + _WINDOWS_LOCK_GAP
+
+    def test_pre_0_3_file_gets_its_id_under_the_lock(self, fake, tmp_path):
+        path = str(tmp_path / "old.bloom")
+        with BloomFilter(capacity=100, error_rate=0.01, filepath=path) as bf:
+            size = bf.total_size
+        with open(path, "r+b") as fh:
+            fh.truncate(size)
+        with BloomFilter(capacity=100, error_rate=0.01, filepath=path) as bf:
+            fake.calls.clear()
+            assert bf._ensure_file_id()
+            assert [mode for mode, _, _ in fake.calls] == [FakeMsvcrt.LK_LOCK, FakeMsvcrt.LK_UNLCK]
+
+
+def test_file_can_be_opened_and_read_while_another_handle_writes(tmp_path):
+    # Regression (Windows CI): with mandatory byte-range locks, a buffered read of
+    # the header or trailer covered the locked byte and failed with EACCES.
+    path = str(tmp_path / "busy.bloom")
+    writer = BloomFilter(capacity=100, error_rate=0.01, filepath=path)
+    writer.add("alice")
+    writer.flush()
+    writer._acquire_write()  # as if this handle were in the middle of an add
+    try:
+        with BloomFilter(capacity=100, error_rate=0.01, filepath=path) as reader:
+            assert reader.file_id == writer.file_id
+            assert "alice" in reader
+            assert "bob" not in reader
+            assert len(reader.to_bytes()) == reader.byte_size
+    finally:
+        writer._release_write()
+    writer.close()

@@ -2,7 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/bloomsieve.svg)](https://pypi.org/project/bloomsieve/)
 [![CI](https://img.shields.io/github/actions/workflow/status/deepak7448/bloomsieve/ci.yml?branch=master&label=CI)](https://github.com/deepak7448/bloomsieve/actions)
-[![Python](https://img.shields.io/badge/python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue)](https://pypi.org/project/bloomsieve/)
+[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue)](https://pypi.org/project/bloomsieve/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 **Stop sending unnecessary membership checks to Redis.** Bloomsieve is a fast,
@@ -125,14 +125,20 @@ answers.
 
 Several processes (gunicorn workers, multiprocessing pools, cron jobs) can open
 the same file. Adds from one are immediately visible to all, and writes take an
-exclusive file lock, so concurrent adds never lose bits. The file lock is POSIX
-only; on Windows use one writer process per file.
+exclusive file lock (`flock` on Linux and macOS, `msvcrt.locking` on Windows),
+so concurrent adds never lose bits.
 
 ```python
 # in every worker process
 bloom = BloomFilter(capacity=1_000_000, error_rate=0.001, filepath="/dev/shm/shared.bloom")
 bloom.add(f"job:{job_id}")
 ```
+
+New files are created owner-only (`mode=0o600`), because anyone who can write
+the file can set bits and make the filter answer "possibly present" for anything.
+If the workers run as different users, put them in one group and pass
+`mode=0o660`; avoid world-writable modes, especially in shared directories such
+as `/dev/shm`.
 
 ### 4. A local pre-filter in front of RedisBloom
 
@@ -234,6 +240,28 @@ under replication:
 svc.rebuild("legacy_filter", all_items)
 ```
 
+### 9. In an asyncio application (FastAPI, aiohttp, ...)
+
+`AsyncBloomFilterService` is the same service on a `redis.asyncio` client. Its
+methods are coroutines, so Redis calls never block the event loop; a lookup the
+local mirror can answer does not touch Redis at all. Arguments, guarantees and
+`on_error` are the same, and sync and async services can share a filter (and
+mirror files).
+
+```python
+import redis.asyncio as redis
+from bloomsieve import AsyncBloomFilterService
+
+svc = AsyncBloomFilterService(redis.Redis(host="redis.internal"), use_mmap=True, mmap_dir="/var/lib/bloomsieve")
+
+await svc.create_filter("active_tokens")
+await svc.add("active_tokens", "tok_abc")
+await svc.exists("active_tokens", "tok_xyz")  # False - answered locally
+```
+
+Local mirror work (mmap access, state files) still runs inline. It is fast,
+but loading a large mirror from a Redis snapshot copies the whole filter once.
+
 ## Examples
 
 Runnable scripts in [`examples/`](examples/). The Redis ones need a server
@@ -250,6 +278,7 @@ without one.
 | [`redis_rotation.py`](examples/redis_rotation.py)                     | `load_ratio` trigger, lock, `rebuild` + `swap`                                          |
 | [`redis_multi_host.py`](examples/redis_multi_host.py)                 | several servers: a write on one is seen by the others; a late joiner loads the snapshot |
 | [`redis_adopt_existing.py`](examples/redis_adopt_existing.py)         | fallback for a filter that is not replicated, then `rebuild`                            |
+| [`redis_async.py`](examples/redis_async.py)                           | `AsyncBloomFilterService`: concurrent lookups from many tasks, `on_error="raise"`        |
 
 ## How it works
 
@@ -289,7 +318,14 @@ Memory is `m / 8` bytes, fixed up front:
 
 `get_optimal_m_k(capacity, error_rate)` returns `(m, k)` without allocating
 anything. Going past `capacity` does not break the filter; its false-positive rate
-gradually rises, which is the signal to rebuild with a larger capacity.
+gradually rises, which is the signal to rebuild with a larger capacity. To see
+how close a filter is, check `estimated_error_rate()` against `error_rate`, or
+`fill_ratio()` (about 0.5 at capacity):
+
+```python
+if bloom.estimated_error_rate() > 2 * bloom.error_rate:
+    logger.warning("bloom filter is over capacity (~%d items)", bloom.approx_count())
+```
 
 ## Benchmarks
 
@@ -318,7 +354,7 @@ environment. Methodology: [docs/benchmarks.md](docs/benchmarks.md).
 
 ## API reference
 
-### `BloomFilter(capacity, error_rate, filepath=None)`
+### `BloomFilter(capacity, error_rate, filepath=None, mode=0o600)`
 
 | Member                              | Description                                                          |
 | ----------------------------------- | -------------------------------------------------------------------- |
@@ -326,24 +362,33 @@ environment. Methodology: [docs/benchmarks.md](docs/benchmarks.md).
 | `add_many(items) -> int`            | Insert many under one lock; returns how many were new.               |
 | `item in bf`                        | `False` = definitely absent, `True` = possibly present.              |
 | `clear()`                           | Reset all bits (configuration kept).                                 |
+| `to_bytes()`, `merge_bytes(data)`   | Copy the bit array; OR another filter's bit array in (union).        |
+| `fill_ratio() -> float`             | Fraction of bits set; about 0.5 at capacity.                         |
+| `approx_count() -> float`           | Estimated number of distinct items added (`inf` if saturated).       |
+| `estimated_error_rate() -> float`   | Current false-positive probability, `fill_ratio() ** k`.             |
 | `flush()`                           | Make file-backed writes durable on disk.                             |
 | `close()`                           | Flush and release the file; also via `with BloomFilter(...) as bf:`. |
 | `closed`                            | `True` after `close()`.                                              |
 | `m`, `k`, `byte_size`, `total_size` | Bits, hash functions, bit-array bytes, file bytes.                   |
 | `newly_created`                     | `True` if this call created the file (or the filter is in memory).   |
+| `format_version`                    | Header format of the file: 1 (written today) or 2 (read); `None` in memory. |
 
-Items are `str` or `bytes`; anything else raises `TypeError`. Operations on a
+`mode` sets the permissions of a newly created file (the umask still applies);
+an existing file keeps its own. `fill_ratio`, `approx_count` and
+`estimated_error_rate` read the whole bit array, so call them now and then, not
+per item. Items are `str` or `bytes`; anything else raises `TypeError`. Operations on a
 closed filter raise `RuntimeError`. A corrupt file raises `BloomFilterFileError`
 (a `ValueError` subclass).
 
-### `BloomFilterService(redis_client, capacity=1_000_000, error_rate=0.001, expansion=2, use_mmap=False, mmap_dir=None, replicate=True, sync_interval=0.5, max_log_entries=1_000_000)`
+### `BloomFilterService(redis_client, capacity=1_000_000, error_rate=0.001, expansion=2, use_mmap=False, mmap_dir=None, replicate=True, sync_interval=0.5, max_log_entries=1_000_000, file_mode=0o600, on_error="assume_present")`
 
 `replicate` turns on the change log that keeps mirrors on different servers in
 sync (it needs a client with the default `decode_responses=False`).
 `sync_interval` bounds how stale a local negative can be. `max_log_entries` is a
 safety cap: if the log ever reaches it (no mirror is compacting), replication of
 that filter switches off and mirrors fall back to Redis until it is rebuilt. Keep
-it well above `write rate × sync_interval`.
+it well above `write rate × sync_interval`. `file_mode` sets the permissions of new mirror,
+state and lock files.
 
 | Method                                                         | Description                                                                        |
 | -------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
@@ -360,9 +405,30 @@ it well above `write rate × sync_interval`.
 | `acquire_lock(name, ttl=600)`, `release_lock(name) -> bool`    | Advisory Redis lock with an ownership token.                                       |
 | `flush(name=None)`, `close(name=None)`                         | Flush / close local mirrors; also usable as a context manager.                     |
 
-When Redis is unreachable, writes return `False` and lookups return a
-conservative `True`, both with a logged warning. Bloomsieve logs through the
-standard `logging` module (`bloomsieve.core`, `bloomsieve.redis_service`).
+`on_error` decides what happens when Redis fails (a `redis.RedisError` or
+`OSError`):
+
+| `on_error`                   | Lookups (`exists`, `exists_many`) | Other methods        | Logged |
+| ---------------------------- | --------------------------------- | -------------------- | ------ |
+| `"assume_present"` (default) | `True`                            | `False`              | yes    |
+| `"assume_absent"`            | `False`                           | `False`              | yes    |
+| `"raise"`                    | the error propagates              | the error propagates | no     |
+
+The default suits de-duplication: a failed check never lets a duplicate
+through. Use `"raise"` when you must fail closed, or need the actual error
+to retry or report it (otherwise a failed write is only a logged `False`). Expected replies are never
+failures: `create_filter` on an existing filter returns `True`, `get_info` on a
+missing one reports `ratio` 1.0, and `swap` from a missing temporary filter
+returns `False`. Any other exception (a bad item type, a bug) propagates in every
+mode. Bloomsieve logs through the standard `logging` module (`bloomsieve.core`,
+`bloomsieve.redis_service`).
+
+### `AsyncBloomFilterService(redis_client, ...)`
+
+Takes the same arguments as `BloomFilterService`, with a `redis.asyncio.Redis`
+client. Every method above is a coroutine (`await svc.exists(...)`), except
+`mark_synced`, which only touches local files. Use `async with` (or
+`await svc.close()`) instead of `with`. Use one instance per event loop.
 
 ## Limitations
 
@@ -376,9 +442,8 @@ standard `logging` module (`bloomsieve.core`, `bloomsieve.redis_service`).
   shared volume).
 - After a machine crash, unflushed mirror writes can be lost; `rebuild()` after
   an unclean shutdown.
-- Cross-process write locking is POSIX only (Linux, macOS).
 - Service locks are advisory (token-checked, but not fenced).
-- Python 3.9–3.13.
+- Python 3.10–3.14.
 
 ## Upgrading from 0.2
 
