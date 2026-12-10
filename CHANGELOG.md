@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+
 - `AsyncBloomFilterService`: the service for asyncio applications, on a
   `redis.asyncio` client. Same arguments, guarantees and `on_error`; methods are
   coroutines, Redis calls never block the event loop, and sync and async hosts
@@ -31,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Python 3.14 support.
 
 ### Changed
+
 - New files are created owner-only (`0o600`, before the umask) instead of
   `0o666`. With a permissive umask, other local users could write bits into a
   filter and make it answer "possibly present" for anything. Pass `mode=0o660`
@@ -54,15 +56,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exports `BloomFilterService` for old imports.
 
 ### Removed
+
 - Python 3.9 support (end of life since October 2025).
 
-## [0.3.0]
+## [0.3.1]
 
 ### Fixed
+
 - **Multi-server correctness.** A local mirror only knew about items added on its
   own machine, so applications running on several servers could get wrong
   "absent" answers. Writes are now replicated through a per-filter change log in
-  Redis, and every mirror catches up before answering a negative (see *Added*).
+  Redis, and every mirror catches up before answering a negative (see _Added_).
 - A local mirror became trusted after a single `add`, and any existing mirror file
   was trusted on open, even when Redis already held items the mirror had never
   seen. That gave wrong "absent" answers. Trust now has to be established
@@ -90,9 +94,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `release_lock()` could delete a lock held by someone else after expiry. Locks
   now carry an ownership token and are released with compare-and-delete.
 - CI never published to PyPI: the pre-release check matched the "a" in
-  `refs/tags/`. Publishing is now driven by GitHub releases (see *Changed*).
+  `refs/tags/`. Publishing is now driven by GitHub releases (see _Changed_).
 
 ### Added
+
 - Replication (`replicate=True`, default): writes go through an atomic Lua script
   that appends to `bloomsieve:{<name>}:log` and runs `BF.MADD`. Mirrors catch up at
   most every `sync_interval` seconds (default 0.5), compact the log into a bit
@@ -112,6 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing filters. CI runs all of them.
 
 ### Changed
+
 - Lookups are about 2x faster for absent items and about 25% faster for present
   ones (incremental double hashing, a single code path for memory and mmap). The
   bit layout and file format are unchanged, and files from 0.2 open correctly.
@@ -134,6 +140,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.2.0]
 
 ### Added
+
 - `BloomFilter.flush()` to explicitly persist mmap-backed writes to disk.
 - `BloomFilterService.flush()` to flush local mmap mirrors.
 - `BloomFilterFileError` raised for unreadable/corrupt mmap files instead of a
@@ -152,6 +159,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   integration suite enabled.
 
 ### Changed
+
 - Redis is now an **optional** dependency. `pip install bloomsieve` installs the
   standalone filter with no runtime dependencies; `pip install bloomsieve[redis]`
   enables `BloomFilterService`.
@@ -167,16 +175,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `swap()` no longer touches local files when the Redis `RENAME` has failed, and
   returns `False` (with a logged error) when the two steps disagree.
 - Reference to a store-and-forward rotation is documented as a two-step operation
-  that is *not* a cross-system atomic transaction.
+  that is _not_ a cross-system atomic transaction.
 - Broad `except Exception` blocks now log before falling back.
 
 ### Removed
+
 - Unsupported marketing claims from README/docstrings (e.g. "zero-latency",
   "zero-downtime", "atomic swap").
 
 ## [0.1.0] - 2026-08-08
 
 ### Added
+
 - Modular package layout under `src/bloomsieve/`.
 - Standalone local `BloomFilter` supporting both in-memory and disk-backed `mmap`
   mode.

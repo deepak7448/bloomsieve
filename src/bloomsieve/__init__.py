@@ -11,7 +11,7 @@ from .core import BloomFilter, BloomFilterFileError
 from .service import BloomFilterService
 from .utils import MAX_HASHES, get_hash_indices, get_optimal_m_k
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "AsyncBloomFilterService",
