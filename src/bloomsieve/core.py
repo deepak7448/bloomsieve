@@ -36,13 +36,16 @@ except ImportError:  # only Windows has msvcrt
 # process through its 10 internal one-second retries.
 _LOCK_BUSY = {errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)}
 
-# Windows: the byte that writers lock.  Windows byte-range locks are mandatory: a
-# read whose requested range covers a byte locked through another handle fails.
-# A buffered read asks for a whole buffer, so the byte must be far beyond any read
-# anyone makes, including older bloomsieve versions and other tools.  Locking past
-# the end of a file is allowed and does not grow it, and a fixed offset is the
-# same for every process whatever the file's header says.
-_WINDOWS_LOCK_OFFSET = 1 << 62
+# Windows: writers lock one byte this far past the end of the file's data (header,
+# bits, trailer).  Windows byte-range locks are mandatory: a read whose requested
+# range covers a byte locked through another handle fails, and a buffered read
+# requests a whole buffer (up to 128 KiB by default), so the byte must lie beyond
+# any read anyone makes, older bloomsieve versions and other tools included.  It
+# must also stay near the data: a fixed huge offset is past the largest file
+# position some file systems accept (seeking fails with EINVAL).  Locking past the
+# end of a file is allowed and does not grow it, and every process computes the
+# same position from the header.
+_WINDOWS_LOCK_GAP = 1 << 24  # 16 MiB
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +187,7 @@ class BloomFilter:
     Concurrency:
         Writes (:meth:`add`, :meth:`add_many`, :meth:`clear`) are serialised with an
         internal thread lock and, for file-backed filters, an exclusive lock on the
-        file (``flock`` on POSIX, ``msvcrt.locking`` of one byte far past the data
+        file (``flock`` on POSIX, ``msvcrt.locking`` of one byte well past the data
         on Windows).  Several threads, and several processes mapping the same file,
         can therefore add concurrently without losing bits.  Lookups take no lock:
         bits are only ever set (outside :meth:`clear`), so a lookup can at worst
@@ -268,7 +271,7 @@ class BloomFilter:
 
     def _load_existing_file(self) -> None:
         # Unbuffered, so every read requests exactly the bytes it needs (see
-        # _WINDOWS_LOCK_OFFSET).
+        # _WINDOWS_LOCK_GAP).
         self._file = open(self.filepath, "r+b", buffering=0)
         try:
             self._file.seek(0)
@@ -388,9 +391,9 @@ class BloomFilter:
             self._lock.release()
 
     def _windows_lock(self, mode: int) -> None:
-        """Lock or unlock the byte at ``_WINDOWS_LOCK_OFFSET``, far past the file's data."""
+        """Lock or unlock one byte ``_WINDOWS_LOCK_GAP`` past the file's data."""
         assert self._lock_fd is not None
-        os.lseek(self._lock_fd, _WINDOWS_LOCK_OFFSET, os.SEEK_SET)
+        os.lseek(self._lock_fd, self.total_size + _FILE_ID_SIZE + _WINDOWS_LOCK_GAP, os.SEEK_SET)
         while True:
             try:
                 msvcrt.locking(self._lock_fd, mode, 1)

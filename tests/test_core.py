@@ -671,8 +671,8 @@ class TestWindowsLock:
         monkeypatch.setattr(core, "msvcrt", fake)
         return fake
 
-    def test_writes_lock_one_byte_far_past_the_data(self, fake, tmp_path):
-        from bloomsieve.core import _WINDOWS_LOCK_OFFSET
+    def test_writes_lock_one_byte_well_past_the_data(self, fake, tmp_path):
+        from bloomsieve.core import _WINDOWS_LOCK_GAP
 
         path = str(tmp_path / "w.bloom")
         with BloomFilter(capacity=100, error_rate=0.01, filepath=path) as bf:
@@ -680,12 +680,14 @@ class TestWindowsLock:
             bf.add("x")
             bf.add_many(["y", "z"])
             bf.clear()
-        lock = (FakeMsvcrt.LK_LOCK, _WINDOWS_LOCK_OFFSET, 1)
-        unlock = (FakeMsvcrt.LK_UNLCK, _WINDOWS_LOCK_OFFSET, 1)
+            offset = bf.total_size + FILE_ID_SIZE + _WINDOWS_LOCK_GAP
+        lock = (FakeMsvcrt.LK_LOCK, offset, 1)
+        unlock = (FakeMsvcrt.LK_UNLCK, offset, 1)
         assert fake.calls == [lock, unlock] * 3
         # Windows locks are mandatory, so the byte must lie beyond any read anyone
-        # makes, buffered ones included: far past the end of any real filter file.
-        assert _WINDOWS_LOCK_OFFSET >= 1 << 62
+        # makes, buffered ones included (Python's largest default buffer is 128 KiB),
+        # yet close enough to the data that every filesystem accepts the position.
+        assert _WINDOWS_LOCK_GAP >= 1 << 24
 
     def test_waits_while_another_process_holds_the_lock(self, fake, tmp_path):
         with BloomFilter(capacity=100, error_rate=0.01, filepath=str(tmp_path / "busy.bloom")) as bf:
@@ -708,6 +710,16 @@ class TestWindowsLock:
         bf = BloomFilter(capacity=100, error_rate=0.01)
         bf.add("x")
         assert fake.calls == []
+
+    def test_format_2_file_uses_its_own_size(self, fake, tmp_path):
+        from bloomsieve.core import _WINDOWS_LOCK_GAP
+
+        path = str(tmp_path / "v2.bloom")
+        TestHeaderV2().make_v2(path)
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            fake.calls.clear()
+            bf.add("x")
+            assert fake.calls[0][1] == 24 + 960 // 8 + FILE_ID_SIZE + _WINDOWS_LOCK_GAP
 
     def test_pre_0_3_file_gets_its_id_under_the_lock(self, fake, tmp_path):
         path = str(tmp_path / "old.bloom")
