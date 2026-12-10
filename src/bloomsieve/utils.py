@@ -76,9 +76,9 @@ _sha256 = hashlib.sha256
 def hash_pair(item: str | bytes) -> tuple[int, int]:
     """Return the two 64-bit base hashes ``(h1, h2)`` for an item.
 
-    This is part of the on-disk format: files written by earlier versions are only
-    readable correctly while this function returns the same values, so it must not
-    change.
+    This is part of the on-disk format (hash function id 0 in a format 2 header):
+    existing files are only readable correctly while this function returns the
+    same values, so it must not change.  A different hash needs a new hash id.
 
     Raises:
         TypeError: If ``item`` is neither ``str`` nor ``bytes``.

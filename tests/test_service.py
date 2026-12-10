@@ -243,7 +243,7 @@ class TestCorePromise:
         # Regression (seen on GitHub Actions): the file system gave the recreated,
         # empty file the old inode number, so an inode-based marker trusted it and
         # exists() answered "absent" for an item that is present.
-        monkeypatch.setattr("bloomsieve.redis_service._file_identity", lambda st: "1:42")
+        monkeypatch.setattr("bloomsieve._mirror.file_identity", lambda st: "1:42")
         mirrored.create_filter("users")
         mirrored.add("users", "alice")
         mirrored.close()
@@ -331,7 +331,7 @@ class TestMmap:
         def broken_init(*args, **kwargs):
             raise OSError("cannot open backing file")
 
-        monkeypatch.setattr("bloomsieve.redis_service.BloomFilter", broken_init)
+        monkeypatch.setattr("bloomsieve._mirror.BloomFilter", broken_init)
         service.redis.execute_command.return_value = 1
         with caplog.at_level(logging.WARNING):
             assert service.exists("users", "anything") is True
@@ -410,7 +410,7 @@ class TestSwap:
         service.redis.rename.side_effect = ConnectionError("down")
         replaced = []
         monkeypatch.setattr(
-            "bloomsieve.redis_service.os.replace",
+            "bloomsieve._mirror.os.replace",
             lambda src, dst: replaced.append((src, dst)),
         )
         with caplog.at_level(logging.ERROR):
@@ -433,7 +433,7 @@ class TestSwap:
     def test_swap_reports_failure_when_local_replace_fails(self, mirrored, fake, monkeypatch, caplog):
         mirrored.create_filter("bloom:live")
         mirrored.rebuild("bloom:temp", ["new"])
-        monkeypatch.setattr("bloomsieve.redis_service.os.replace", _raising_replace)
+        monkeypatch.setattr("bloomsieve._mirror.os.replace", _raising_replace)
         with caplog.at_level(logging.ERROR):
             assert mirrored.swap("bloom:temp", "bloom:live") is False
         assert "failed after Redis rename succeeded" in caplog.text
@@ -723,3 +723,12 @@ class TestOnError:
         svc = _down_service(tmp_path, "assume_present")
         svc.redis.execute_command.side_effect = TimeoutError("socket timed out")
         assert svc.exists("f", "x") is True
+
+
+def test_old_import_location_still_works():
+    from bloomsieve import AsyncBloomFilterService
+    from bloomsieve.redis_service import AsyncBloomFilterService as OldAsync
+    from bloomsieve.redis_service import BloomFilterService as Old
+
+    assert Old is BloomFilterService
+    assert OldAsync is AsyncBloomFilterService

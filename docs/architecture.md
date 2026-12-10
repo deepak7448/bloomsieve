@@ -8,12 +8,15 @@ unnecessary remote membership checks against RedisBloom.
 | Component | Purpose |
 | --- | --- |
 | `BloomFilter` (`src/bloomsieve/core.py`) | Standalone Bloom filter with an in-memory mode and a persistent memory-mapped (`mmap`) file mode. Zero runtime dependencies. |
-| `BloomFilterService` (`src/bloomsieve/redis_service.py`) | Optional integration layer that combines RedisBloom with a local mmap pre-filter. Requires the `redis` package (installed via `pip install bloomsieve[redis]`). |
+| `BloomFilterService` (`src/bloomsieve/service.py`) | Optional integration layer that combines RedisBloom with a local mmap pre-filter. Requires the `redis` package (installed via `pip install bloomsieve[redis]`). |
+| `AsyncBloomFilterService` (`src/bloomsieve/aio.py`) | The same service for asyncio, on a `redis.asyncio` client. |
+| `_engine.py`, `_mirror.py`, `_ops.py` | The service logic shared by both (see [Service structure](#service-structure)), the local mirror files, and the Redis operations and Lua scripts. `redis_service.py` re-exports both services for old imports. |
 | `utils.py` | Sizing (`m`, `k`) and Kirsch-Mitzenmacher double-hashing helpers. |
 
 ## On-disk format
 
-A 16-byte header is followed by the bit array:
+Two header formats exist. Every release so far writes **format 1**, a 16-byte
+header followed by the bit array:
 
 ```
 offset  size  meaning
@@ -30,6 +33,30 @@ vouch for a fresh, empty file. Readers map only the header and bit array, so fil
 with a trailer remain readable by 0.2, and 0.2 files without one are given an id
 the first time the service opens them.
 
+**Format 2** is read since 0.4 but not written yet. Its 24-byte header starts
+with a magic word, so other files fail loudly, and records which hash function
+the bits were set with, so a later release can add a faster hash without
+misreading older files:
+
+```
+offset  size  meaning
+0       4     b"BLMS"
+4       2     format version (2; unsigned 16-bit, little-endian)
+6       2     hash function id (0 = SHA-256 with Kirsch-Mitzenmacher, below)
+8       8     m
+16      8     k
+24      m//8  bit array; bit i is (byte 24 + i//8) >> (i%8)
+24+m//8 24    optional trailer, as in format 1
+```
+
+A format 1 header can never start with `b"BLMS"`: as the low bytes of `m` those
+bytes give `m % 8 == 2`, and `m` is always a multiple of 8. A file with an unknown
+format version or hash id raises `BloomFilterFileError` telling you to upgrade.
+Release 0.3 and older read a format 2 header as an absurd `m`, so they reject the
+file instead of misreading it. That is why new files are still written in format
+1: switching (`_WRITE_FORMAT` in `core.py`) would lock out any process still on
+0.3 that shares a file or mirror directory.
+
 `m` is always a multiple of 8 so the bit array is byte-aligned, and `k` is at most
 128 (`MAX_HASHES`; sizing rejects error rates that would need more). When a filter
 is reopened, the stored header wins over the constructor's `capacity`/`error_rate`,
@@ -37,7 +64,7 @@ which guarantees a filter is always reopened with the same parameters it was
 created with. The header is validated against the file size on load; an unreadable
 or implausible header raises `BloomFilterFileError`.
 
-The format, including the hashing below, has not changed since 0.2: files written
+The bit layout and the hashing below have not changed since 0.2: files written
 by older versions open and answer correctly. A golden-value test guards this.
 
 ### Creating a file
@@ -72,6 +99,32 @@ big-integer multiplication; `get_hash_indices` exposes the reference formula.
 - Windows has no `fcntl`, so there is no cross-process lock there: use one writer
   process per file.
 - Do not `close()` a filter while other threads are still using it.
+
+## Service structure
+
+The replication logic (catch-up, bootstrap, compaction, rebuild, swap) is
+written once, in `_engine.py`, as generators. Where the logic needs Redis it
+*yields* an operation (`Cmd`, `Script` or `Pipe` from `_ops.py`) instead of
+calling a client, and receives the result, or has the exception thrown in at
+that point, so its `try`/`except` blocks work as they would around a direct call.
+
+`BloomFilterService._run` performs each operation with a `redis.Redis` client;
+`AsyncBloomFilterService._run` awaits it on a `redis.asyncio` client. That is
+the only difference between the two services, so a fix to the logic reaches both.
+
+Two locks:
+
+- A reentrant thread lock guards the cache of open mirrors (`MirrorStore`). It is
+  only held for local work, never across a Redis call.
+- The sync lock serialises catch-ups and the mirror changes of
+  `rebuild`/`swap`/`close`/`flush`, and is held across the Redis calls of a
+  catch-up. The logic takes it by yielding `LOCK` and releases it in a `finally`
+  by yielding `UNLOCK`. The sync service uses the same thread lock (so its
+  behaviour is unchanged); the async service uses an `asyncio.Lock`. A cancelled
+  task releases it on the way out.
+
+Local mirror work (`mmap`, marker files, the bootstrap `flock`) runs inline in
+both services.
 
 ## Membership flow
 
@@ -312,5 +365,10 @@ instances do not share state other than files on disk and keys in Redis.
   `mmap_dir` and two different names (`a/b`, `a_b`) never share a file.
 - Untrusted/malformed mmap files are rejected by header validation; the package
   never evaluates or deserialises untrusted content.
+- New filter, mirror, marker and lock files are created owner-only (`0o600`,
+  then the umask). Anyone who can write a filter file can set bits and make it
+  answer "possibly present" for any item; anyone who can write a mirror or marker
+  can make the service answer "absent" locally. Widen `mode`/`file_mode` only for
+  trusted users, for example a group with `0o660`.
 - Redis is configured and supplied by the caller (connection details, timeouts,
   auth); Bloomsieve never holds connection secrets.

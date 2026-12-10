@@ -28,8 +28,33 @@ except ImportError:  # pragma: no cover - Windows has no fcntl
 
 logger = logging.getLogger(__name__)
 
+# Format 1, written by every release so far: 16 bytes, unsigned m (bit count) and
+# unsigned k (hash count).
 _HEADER = struct.Struct("<QQ")
-_HEADER_SIZE = _HEADER.size  # 16 bytes: unsigned m (bit count), unsigned k (hash count)
+_HEADER_SIZE = _HEADER.size
+
+# Format 2, read since 0.4 but not written yet: a magic word, the format version
+# and a hash function id, then m and k (24 bytes).  The hash id lets a later
+# release add a faster hash without misreading older files, and the magic word
+# makes non-filter files fail loudly.  A format 1 header can never start with the
+# magic word: as the low bytes of m it would make m % 8 == 2, and format 1
+# requires m % 8 == 0.  Older releases read a format 2 header as an absurd m and
+# reject the file instead of misreading it.
+_MAGIC = b"BLMS"
+_HEADER_V2 = struct.Struct("<4sHHQQ")
+_HASH_SHA256_KM = 0  # utils.hash_pair: SHA-256 with Kirsch-Mitzenmacher double hashing
+_SUPPORTED_FORMATS = (1, 2)
+_SUPPORTED_HASHES = (_HASH_SHA256_KM,)
+#: Format of newly created files.  Switch to 2 once releases that cannot read
+#: format 2 (0.3 and older) are no longer expected to share files.
+_WRITE_FORMAT = 1
+
+
+def _header_bytes(m: int, k: int, version: int) -> bytes:
+    if version == 1:
+        return _HEADER.pack(m, k)
+    return _HEADER_V2.pack(_MAGIC, version, _HASH_SHA256_KM, m, k)
+
 
 # Optional trailer after the bit array: a magic word and 16 random bytes that give
 # every file a unique identity.  Inode numbers are not enough, because a deleted
@@ -47,10 +72,13 @@ DEFAULT_FILE_MODE = 0o600
 _MERGE_BLOCK = 1 << 20
 
 
-def _publish_file(path: str, m: int, k: int, replace: bool, mode: int = DEFAULT_FILE_MODE) -> bool:
+def _publish_file(
+    path: str, m: int, k: int, replace: bool, mode: int = DEFAULT_FILE_MODE, version: int = _WRITE_FORMAT
+) -> bool:
     """Write a complete, zeroed filter file with geometry ``(m, k)`` and move it into place.
 
-    The file is created with permissions ``mode`` (the process umask still applies).
+    The file is created with permissions ``mode`` (the process umask still applies)
+    and a header of format ``version``.
 
     With ``replace=False`` an existing file is never overwritten (the file is
     published with a hard link, which fails atomically if the target exists).
@@ -60,11 +88,12 @@ def _publish_file(path: str, m: int, k: int, replace: bool, mode: int = DEFAULT_
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(_HEADER.pack(m, k))
+            header = _header_bytes(m, k, version)
+            fh.write(header)
             # Extending with truncate yields zero bytes without writing them, and
             # creates a sparse file where the filesystem supports it.
-            fh.truncate(_HEADER_SIZE + m // 8)
-            fh.seek(_HEADER_SIZE + m // 8)
+            fh.truncate(len(header) + m // 8)
+            fh.seek(len(header) + m // 8)
             fh.write(_FILE_ID_MAGIC + os.urandom(16))
         if replace:
             os.replace(tmp_path, path)
@@ -112,6 +141,9 @@ class BloomFilter:
         capacity, error_rate: The values passed to the constructor.  When an existing
             file is reopened these are *not* read back from it; ``m`` and ``k`` are the
             authoritative stored configuration.
+        format_version: On-disk header format of the file (1 or 2; ``None`` for
+            in-memory filters).  New files are written in format 1; format 2 files
+            are read too.
         file_id: A random identifier stored in the file's trailer (``None`` for
             in-memory filters and for files written before 0.3).  A recreated
             file always gets a new one, even if the file system reuses the inode.
@@ -167,6 +199,7 @@ class BloomFilter:
         self._offset = 0
         self._lock = threading.Lock()
         self.file_id: str | None = None
+        self.format_version: int | None = None
 
         self.newly_created = True
         self.synced = True
@@ -218,15 +251,29 @@ class BloomFilter:
         self._file = open(self.filepath, "r+b")
         try:
             self._file.seek(0)
-            header = self._file.read(_HEADER_SIZE)
-            m, k = _HEADER.unpack(header)
+            raw = self._file.read(_HEADER_V2.size)
+            if raw.startswith(_MAGIC):
+                _, version, hash_id, m, k = _HEADER_V2.unpack(raw)
+                header_size = _HEADER_V2.size
+            else:
+                version, hash_id = 1, _HASH_SHA256_KM
+                m, k = _HEADER.unpack(raw[:_HEADER_SIZE])
+                header_size = _HEADER_SIZE
         except (struct.error, OSError) as exc:
             self._file.close()
             self._file = None
             raise BloomFilterFileError(f"unreadable Bloom filter header in {self.filepath!r}: {exc}") from exc
 
+        if version not in _SUPPORTED_FORMATS or hash_id not in _SUPPORTED_HASHES:
+            self._file.close()
+            self._file = None
+            what = f"format version {version}" if version not in _SUPPORTED_FORMATS else f"hash function {hash_id}"
+            raise BloomFilterFileError(
+                f"{self.filepath!r} uses {what}, which this version of bloomsieve cannot read; upgrade bloomsieve"
+            )
+
         bit_area = m // 8
-        full_size = _HEADER_SIZE + bit_area
+        full_size = header_size + bit_area
         file_size = os.fstat(self._file.fileno()).st_size
         if not (m >= 8 and m % 8 == 0 and 1 <= k <= MAX_HASHES and full_size <= file_size):
             self._file.close()
@@ -255,7 +302,8 @@ class BloomFilter:
             self._file = None
             raise
         self._buf = self._mmap
-        self._offset = _HEADER_SIZE
+        self._offset = header_size
+        self.format_version = version
         self.file_id = self._read_file_id()
         self.newly_created = False
         self.synced = True
@@ -501,7 +549,7 @@ class BloomFilter:
         self._acquire_write()
         try:
             if self._mmap is not None:
-                self._mmap[_HEADER_SIZE:] = bytes(self.byte_size)
+                self._mmap[self._offset :] = bytes(self.byte_size)
                 self._mmap.flush()
             else:
                 buf[:] = bytes(self.byte_size)

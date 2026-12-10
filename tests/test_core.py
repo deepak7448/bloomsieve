@@ -548,3 +548,91 @@ class TestSaturation:
         assert 0.005 < bf.estimated_error_rate() < 0.02
         bf.add_many(f"more-{i}" for i in range(20_000))
         assert bf.estimated_error_rate() > 0.1
+
+
+class TestHeaderV2:
+    """Format 2: b"BLMS", version, hash id, m, k.  Read now; still written as format 1."""
+
+    V2 = struct.Struct("<4sHHQQ")
+
+    def make_v2(self, path, m=960, k=7, version=2, hash_id=0, trailer=True):
+        from bloomsieve.core import _FILE_ID_MAGIC
+
+        with open(path, "wb") as fh:
+            fh.write(self.V2.pack(b"BLMS", version, hash_id, m, k))
+            fh.write(bytes(m // 8))
+            if trailer:
+                fh.write(_FILE_ID_MAGIC + os.urandom(16))
+
+    def test_new_files_still_use_format_1(self, tmp_path):
+        path = str(tmp_path / "f1.bloom")
+        with BloomFilter(capacity=100, error_rate=0.01, filepath=path) as bf:
+            assert bf.format_version == 1
+            assert header_of(path) == (bf.m, bf.k)
+        with open(path, "rb") as fh:
+            assert not fh.read(4).startswith(b"BLMS")
+
+    def test_reads_and_writes_a_format_2_file(self, tmp_path):
+        path = str(tmp_path / "f2.bloom")
+        self.make_v2(path)
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            assert bf.format_version == 2
+            assert (bf.m, bf.k) == (960, 7)  # the stored geometry wins
+            assert bf.file_id is not None
+            bf.add_many(["alice", "bob", b"\x00\xff"])
+            bits = bf.to_bytes()
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            assert "alice" in bf and "bob" in bf and "carol" not in bf
+        # Same bits as a format 1 filter with the same geometry (the golden layout).
+        reference = BloomFilter(capacity=100, error_rate=0.01)
+        reference.add_many(["alice", "bob", b"\x00\xff"])
+        assert bits == reference.to_bytes()
+        with open(path, "rb") as fh:
+            assert self.V2.unpack(fh.read(self.V2.size)) == (b"BLMS", 2, 0, 960, 7)
+
+    def test_clear_keeps_the_format_2_header(self, tmp_path):
+        path = str(tmp_path / "clear.bloom")
+        self.make_v2(path)
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            bf.add("x")
+            bf.clear()
+            assert "x" not in bf
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            assert bf.format_version == 2 and (bf.m, bf.k) == (960, 7)
+
+    def test_format_2_file_without_trailer_gets_an_id(self, tmp_path):
+        path = str(tmp_path / "noid.bloom")
+        self.make_v2(path, trailer=False)
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            assert bf.file_id is None
+            new_id = bf._ensure_file_id()
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            assert bf.file_id == new_id
+
+    @pytest.mark.parametrize("version,hash_id,match", [(3, 0, "format version 3"), (2, 1, "hash function 1")])
+    def test_unknown_version_or_hash_is_rejected(self, tmp_path, version, hash_id, match):
+        path = str(tmp_path / "future.bloom")
+        self.make_v2(path, version=version, hash_id=hash_id)
+        with pytest.raises(BloomFilterFileError, match=match):
+            BloomFilter(capacity=5, error_rate=0.5, filepath=path)
+
+    def test_truncated_format_2_header_is_rejected(self, tmp_path):
+        path = str(tmp_path / "short.bloom")
+        with open(path, "wb") as fh:
+            fh.write(self.V2.pack(b"BLMS", 2, 0, 960, 7)[:20])
+        with pytest.raises(BloomFilterFileError):
+            BloomFilter(capacity=5, error_rate=0.5, filepath=path)
+
+    def test_format_2_is_rejected_by_the_format_1_check(self, tmp_path):
+        # What bloomsieve 0.3 does with a format 2 file: read 16 bytes as (m, k)
+        # and validate them.  It must refuse, never read the file as bits.
+        path = str(tmp_path / "f2.bloom")
+        self.make_v2(path)
+        m, k = header_of(path)
+        size = os.path.getsize(path)
+        assert not (m >= 8 and m % 8 == 0 and 1 <= k <= MAX_HASHES and 16 + m // 8 <= size)
+
+    def test_magic_cannot_start_a_valid_format_1_header(self):
+        m = int.from_bytes(b"BLMS", "little")  # low 32 bits of m if a format 1 file began with it
+        assert m % 8 != 0  # format 1 requires m % 8 == 0, so the formats cannot be confused
+

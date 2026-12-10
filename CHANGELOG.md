@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `AsyncBloomFilterService`: the service for asyncio applications, on a
+  `redis.asyncio` client. Same arguments, guarantees and `on_error`; methods are
+  coroutines, Redis calls never block the event loop, and sync and async hosts
+  can share filters and mirror files. See `examples/redis_async.py`.
 - `BloomFilter.fill_ratio()`, `approx_count()` and `estimated_error_rate()`, to
   tell when a filter has gone past its capacity.
 - `BloomFilter(mode=...)` and `BloomFilterService(file_mode=...)` set the
@@ -16,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behaviour), `"assume_absent"` (failed lookups answer `False`) or `"raise"`
   (Redis errors propagate, so callers can retry or fail instead of getting a
   logged `False`).
+- Reading of the on-disk **format 2** header (`b"BLMS"`, format version, hash
+  function id, `m`, `k`), so a later release can change the hash or layout
+  without misreading files. New files are still written in format 1, which 0.3
+  and older can read; `BloomFilter.format_version` says which a file uses.
+  Unknown versions and hash ids raise `BloomFilterFileError`.
 - Python 3.14 support.
 
 ### Changed
@@ -36,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hatchling 1.27 or later.
 - Coverage is no longer part of every `pytest` run; CI passes `--cov` itself, so
   `pytest-cov` is not needed to run the tests.
+- The service code is split into `service.py` (sync), `aio.py` (async),
+  `_engine.py` (the shared logic), `_mirror.py` (local mirror files) and
+  `_ops.py` (Redis operations and Lua scripts). `bloomsieve.redis_service` still
+  exports `BloomFilterService` for old imports.
 
 ### Removed
 - Python 3.9 support (end of life since October 2025).

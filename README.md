@@ -240,6 +240,28 @@ under replication:
 svc.rebuild("legacy_filter", all_items)
 ```
 
+### 9. In an asyncio application (FastAPI, aiohttp, ...)
+
+`AsyncBloomFilterService` is the same service on a `redis.asyncio` client. Its
+methods are coroutines, so Redis calls never block the event loop; a lookup the
+local mirror can answer does not touch Redis at all. Arguments, guarantees and
+`on_error` are the same, and sync and async services can share a filter (and
+mirror files).
+
+```python
+import redis.asyncio as redis
+from bloomsieve import AsyncBloomFilterService
+
+svc = AsyncBloomFilterService(redis.Redis(host="redis.internal"), use_mmap=True, mmap_dir="/var/lib/bloomsieve")
+
+await svc.create_filter("active_tokens")
+await svc.add("active_tokens", "tok_abc")
+await svc.exists("active_tokens", "tok_xyz")  # False - answered locally
+```
+
+Local mirror work (mmap access, state files) still runs inline. It is fast,
+but loading a large mirror from a Redis snapshot copies the whole filter once.
+
 ## Examples
 
 Runnable scripts in [`examples/`](examples/). The Redis ones need a server
@@ -256,6 +278,7 @@ without one.
 | [`redis_rotation.py`](examples/redis_rotation.py)                     | `load_ratio` trigger, lock, `rebuild` + `swap`                                          |
 | [`redis_multi_host.py`](examples/redis_multi_host.py)                 | several servers: a write on one is seen by the others; a late joiner loads the snapshot |
 | [`redis_adopt_existing.py`](examples/redis_adopt_existing.py)         | fallback for a filter that is not replicated, then `rebuild`                            |
+| [`redis_async.py`](examples/redis_async.py)                           | `AsyncBloomFilterService`: concurrent lookups from many tasks, `on_error="raise"`        |
 
 ## How it works
 
@@ -348,6 +371,7 @@ environment. Methodology: [docs/benchmarks.md](docs/benchmarks.md).
 | `closed`                            | `True` after `close()`.                                              |
 | `m`, `k`, `byte_size`, `total_size` | Bits, hash functions, bit-array bytes, file bytes.                   |
 | `newly_created`                     | `True` if this call created the file (or the filter is in memory).   |
+| `format_version`                    | Header format of the file: 1 (written today) or 2 (read); `None` in memory. |
 
 `mode` sets the permissions of a newly created file (the umask still applies);
 an existing file keeps its own. `fill_ratio`, `approx_count` and
@@ -398,6 +422,13 @@ missing one reports `ratio` 1.0, and `swap` from a missing temporary filter
 returns `False`. Any other exception (a bad item type, a bug) propagates in every
 mode. Bloomsieve logs through the standard `logging` module (`bloomsieve.core`,
 `bloomsieve.redis_service`).
+
+### `AsyncBloomFilterService(redis_client, ...)`
+
+Takes the same arguments as `BloomFilterService`, with a `redis.asyncio.Redis`
+client. Every method above is a coroutine (`await svc.exists(...)`), except
+`mark_synced`, which only touches local files. Use `async with` (or
+`await svc.close()`) instead of `with`. Use one instance per event loop.
 
 ## Limitations
 
