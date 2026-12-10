@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import logging
 import multiprocessing
@@ -337,9 +338,8 @@ class TestConcurrency:
 
     def test_processes_sharing_one_file_lose_no_items(self, tmp_path):
         # Regression: unlocked read-modify-write of shared bytes lost bits.
-        if not hasattr(os, "fork"):
-            pytest.skip("needs fork")
-        ctx = multiprocessing.get_context("fork")
+        # fork where available (fast); spawn on Windows, so the msvcrt lock is tested there.
+        ctx = multiprocessing.get_context("fork" if hasattr(os, "fork") else "spawn")
         paths = [str(tmp_path / f"t{t}.bloom") for t in range(40)]
         for p in paths:
             BloomFilter(capacity=300, error_rate=0.3, filepath=p).close()
@@ -636,3 +636,82 @@ class TestHeaderV2:
         m = int.from_bytes(b"BLMS", "little")  # low 32 bits of m if a format 1 file began with it
         assert m % 8 != 0  # format 1 requires m % 8 == 0, so the formats cannot be confused
 
+
+class FakeMsvcrt:
+    """Records msvcrt.locking calls; can pretend another process holds the lock."""
+
+    LK_LOCK, LK_UNLCK = 1, 0
+
+    def __init__(self, busy_attempts=0, error=None):
+        self.calls = []
+        self.busy_attempts = busy_attempts
+        self.error = error
+
+    def locking(self, fd, mode, nbytes):
+        position = os.lseek(fd, 0, os.SEEK_CUR)
+        self.calls.append((mode, position, nbytes))
+        if mode == self.LK_LOCK:
+            if self.error is not None:
+                raise self.error
+            if self.busy_attempts:
+                self.busy_attempts -= 1
+                # What LK_LOCK raises after its 10 internal one-second retries.
+                raise OSError(errno.EDEADLOCK, "Resource deadlock avoided")
+
+
+class TestWindowsLock:
+    """The Windows (msvcrt) write lock, driven through a stand-in on any OS."""
+
+    @pytest.fixture
+    def fake(self, monkeypatch):
+        from bloomsieve import core
+
+        fake = FakeMsvcrt()
+        monkeypatch.setattr(core, "fcntl", None)
+        monkeypatch.setattr(core, "msvcrt", fake)
+        return fake
+
+    def test_writes_lock_one_byte_after_the_trailer(self, fake, tmp_path):
+        path = str(tmp_path / "w.bloom")
+        with BloomFilter(capacity=100, error_rate=0.01, filepath=path) as bf:
+            fake.calls.clear()
+            bf.add("x")
+            bf.add_many(["y", "z"])
+            bf.clear()
+            offset = bf.total_size + FILE_ID_SIZE
+        lock = (FakeMsvcrt.LK_LOCK, offset, 1)
+        unlock = (FakeMsvcrt.LK_UNLCK, offset, 1)
+        assert fake.calls == [lock, unlock] * 3
+        # The locked byte is past the data, so other processes can still read the
+        # header and trailer while a write holds the lock.
+        assert offset >= os.path.getsize(path)
+
+    def test_waits_while_another_process_holds_the_lock(self, fake, tmp_path):
+        with BloomFilter(capacity=100, error_rate=0.01, filepath=str(tmp_path / "busy.bloom")) as bf:
+            fake.calls.clear()
+            fake.busy_attempts = 2
+            assert bf.add("x") is True
+            modes = [mode for mode, _, _ in fake.calls]
+            assert modes == [FakeMsvcrt.LK_LOCK] * 3 + [FakeMsvcrt.LK_UNLCK]
+            assert "x" in bf
+
+    def test_other_lock_errors_propagate_and_release_the_thread_lock(self, fake, tmp_path):
+        with BloomFilter(capacity=100, error_rate=0.01, filepath=str(tmp_path / "err.bloom")) as bf:
+            fake.error = OSError(errno.EBADF, "Bad file descriptor")
+            with pytest.raises(OSError, match="Bad file descriptor"):
+                bf.add("x")
+            fake.error = None
+            assert bf.add("x") is True  # the thread lock was released
+
+    def test_in_memory_filters_take_no_file_lock(self, fake):
+        bf = BloomFilter(capacity=100, error_rate=0.01)
+        bf.add("x")
+        assert fake.calls == []
+
+    def test_format_2_file_uses_its_own_size(self, fake, tmp_path):
+        path = str(tmp_path / "v2.bloom")
+        TestHeaderV2().make_v2(path)
+        with BloomFilter(capacity=5, error_rate=0.5, filepath=path) as bf:
+            fake.calls.clear()
+            bf.add("x")
+            assert fake.calls[0][1] == 24 + 960 // 8 + FILE_ID_SIZE

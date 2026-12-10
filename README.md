@@ -125,8 +125,8 @@ answers.
 
 Several processes (gunicorn workers, multiprocessing pools, cron jobs) can open
 the same file. Adds from one are immediately visible to all, and writes take an
-exclusive file lock, so concurrent adds never lose bits. The file lock is POSIX
-only; on Windows use one writer process per file.
+exclusive file lock (`flock` on Linux and macOS, `msvcrt.locking` on Windows),
+so concurrent adds never lose bits.
 
 ```python
 # in every worker process
@@ -442,7 +442,6 @@ client. Every method above is a coroutine (`await svc.exists(...)`), except
   shared volume).
 - After a machine crash, unflushed mirror writes can be lost; `rebuild()` after
   an unclean shutdown.
-- Cross-process write locking is POSIX only (Linux, macOS).
 - Service locks are advisory (token-checked, but not fenced).
 - Python 3.10–3.14.
 

@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without misreading files. New files are still written in format 1, which 0.3
   and older can read; `BloomFilter.format_version` says which a file uses.
   Unknown versions and hash ids raise `BloomFilterFileError`.
+- A cross-process write lock on Windows (`msvcrt.locking`), so processes
+  sharing a filter file no longer lose bits there. CI now also runs the tests on
+  Windows.
 - Python 3.14 support.
 
 ### Changed

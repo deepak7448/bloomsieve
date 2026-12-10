@@ -71,6 +71,32 @@ jobs:
             echo "::endgroup::"
           done
 
+  test-windows:
+    # Windows has no fcntl: this job exercises the msvcrt write lock, including
+    # several processes writing one file.  GitHub's Windows runners cannot run
+    # service containers, so the live Redis tests skip here.
+    name: Test (Windows, Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and development dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,redis]"
+
+      - name: Run tests
+        run: pytest
+
   package:
     name: Build and check package
     runs-on: ubuntu-24.04

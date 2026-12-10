@@ -89,15 +89,20 @@ big-integer multiplication; `get_hash_indices` exposes the reference formula.
 ## Concurrency
 
 - **Writes** (`add`, `add_many`, `clear`) take a per-instance thread lock and, for
-  file-backed filters on POSIX, an exclusive `flock` on the file. Setting a bit is
+  file-backed filters, an exclusive lock on the file. Setting a bit is
   a read-modify-write of one byte, so without the lock two writers touching the
   same byte could erase each other's bit, which is a false negative. With it,
   threads and processes sharing a file never lose an add. `add_many` takes the
   lock once per batch, which is why it is faster than `add` in a loop.
 - **Lookups** take no lock. Bits only ever go from 0 to 1 (outside `clear`), so a
   concurrent lookup can at worst miss an add that has not finished yet.
-- Windows has no `fcntl`, so there is no cross-process lock there: use one writer
-  process per file.
+- The file lock is `flock` on POSIX. Windows has no `flock`; there the writer
+  locks one byte just past the file's data with `msvcrt.locking`, through its own
+  unbuffered handle. Windows byte-range locks are mandatory, so locking the header
+  would make other processes fail to read it; past the end of the file nothing is
+  ever read, and every process computes the same position from the header.
+  `LK_LOCK` gives up after about 10 seconds, so the writer keeps retrying while
+  another process holds the lock.
 - Do not `close()` a filter while other threads are still using it.
 
 ## Service structure

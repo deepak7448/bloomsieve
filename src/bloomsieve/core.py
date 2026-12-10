@@ -9,6 +9,7 @@ persistence.
 
 from __future__ import annotations
 
+import errno
 import logging
 import math
 import mmap
@@ -25,6 +26,15 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows has no fcntl
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # only Windows has msvcrt
+    msvcrt = None  # type: ignore[assignment]
+
+# What msvcrt.locking(LK_LOCK) raises when the range stays locked by another
+# process through its 10 internal one-second retries.
+_LOCK_BUSY = {errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)}
 
 logger = logging.getLogger(__name__)
 
@@ -165,12 +175,12 @@ class BloomFilter:
 
     Concurrency:
         Writes (:meth:`add`, :meth:`add_many`, :meth:`clear`) are serialised with an
-        internal thread lock and, for file-backed filters on POSIX systems, an
-        exclusive ``flock`` on the file.  Several threads, and several processes
-        mapping the same file, can therefore add concurrently without losing bits.
-        Lookups take no lock: bits are only ever set (outside :meth:`clear`), so a
-        lookup can at worst miss an add that is still in flight.  On Windows there is
-        no cross-process lock; use a single writer process per file there.
+        internal thread lock and, for file-backed filters, an exclusive lock on the
+        file (``flock`` on POSIX, ``msvcrt.locking`` of one byte past the data on
+        Windows).  Several threads, and several processes mapping the same file,
+        can therefore add concurrently without losing bits.  Lookups take no lock:
+        bits are only ever set (outside :meth:`clear`), so a lookup can at worst
+        miss an add that is still in flight.
         Do not :meth:`close` a filter while other threads are still using it.
     """
 
@@ -200,6 +210,7 @@ class BloomFilter:
         self._lock = threading.Lock()
         self.file_id: str | None = None
         self.format_version: int | None = None
+        self._lock_fd: int | None = None  # Windows: unbuffered handle for msvcrt.locking
 
         self.newly_created = True
         self.synced = True
@@ -304,6 +315,10 @@ class BloomFilter:
         self._buf = self._mmap
         self._offset = header_size
         self.format_version = version
+        if fcntl is None and msvcrt is not None:
+            # A separate unbuffered handle: msvcrt.locking locks at the handle's OS
+            # position, which a buffered file object does not always move on seek.
+            self._lock_fd = os.open(self.filepath, os.O_RDWR | getattr(os, "O_BINARY", 0))
         self.file_id = self._read_file_id()
         self.newly_created = False
         self.synced = True
@@ -344,19 +359,41 @@ class BloomFilter:
 
     def _acquire_write(self) -> None:
         self._lock.acquire()
-        if self._file is not None and fcntl is not None:
-            try:
+        try:
+            if self._file is not None and fcntl is not None:
                 fcntl.flock(self._file.fileno(), fcntl.LOCK_EX)
-            except BaseException:
-                self._lock.release()
-                raise
+            elif self._lock_fd is not None:
+                self._windows_lock(msvcrt.LK_LOCK)
+        except BaseException:
+            self._lock.release()
+            raise
 
     def _release_write(self) -> None:
         try:
             if self._file is not None and fcntl is not None:
                 fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
+            elif self._lock_fd is not None:
+                self._windows_lock(msvcrt.LK_UNLCK)
         finally:
             self._lock.release()
+
+    def _windows_lock(self, mode: int) -> None:
+        """Lock or unlock one byte just past the file's data (header, bits, trailer).
+
+        Windows byte-range locks are mandatory: locking the header would make other
+        processes fail to read it.  Locking past the end of the file is allowed, and
+        every process computes the same position from the header.
+        """
+        assert self._lock_fd is not None
+        os.lseek(self._lock_fd, self.total_size + _FILE_ID_SIZE, os.SEEK_SET)
+        while True:
+            try:
+                msvcrt.locking(self._lock_fd, mode, 1)
+                return
+            except OSError as exc:
+                if mode != msvcrt.LK_LOCK or exc.errno not in _LOCK_BUSY:
+                    raise
+                # Another process is still writing; keep waiting.
 
     def _live_buffer(self) -> mmap.mmap | bytearray:
         buf = self._buf
@@ -581,6 +618,9 @@ class BloomFilter:
             if self._file is not None:
                 self._file.close()
                 self._file = None
+            if self._lock_fd is not None:
+                os.close(self._lock_fd)
+                self._lock_fd = None
             self._bitarray = None
 
     @property
